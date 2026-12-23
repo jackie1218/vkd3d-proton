@@ -750,6 +750,25 @@ static uint32_t d3d12_cached_pipeline_entry_name_table_size(const struct vkd3d_c
         return sizeof(entry->key.internal_key_hash);
 }
 
+static void vkd3d_pipeline_library_add_size_atomic(size_t *target, size_t value)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    vkd3d_atomic_generic_add(target, value, vkd3d_memory_order_relaxed);
+#elif SIZE_MAX == UINT64_MAX
+    uint64_t expected = vkd3d_atomic_uint64_load_explicit((UINT64 *)target, vkd3d_memory_order_relaxed);
+    for (;;)
+    {
+        uint64_t actual = vkd3d_atomic_uint64_compare_exchange((UINT64 *)target, expected,
+                expected + (uint64_t)value, vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed);
+        if (actual == expected)
+            break;
+        expected = actual;
+    }
+#else
+    vkd3d_atomic_uint32_add((uint32_t *)target, (uint32_t)value, vkd3d_memory_order_relaxed);
+#endif
+}
+
 static bool d3d12_pipeline_library_insert_hash_map_blob_locked(struct d3d12_pipeline_library *pipeline_library,
         struct hash_map *map, const struct vkd3d_cached_pipeline_entry *entry)
 {
@@ -757,8 +776,10 @@ static bool d3d12_pipeline_library_insert_hash_map_blob_locked(struct d3d12_pipe
     if ((new_entry = (const struct vkd3d_cached_pipeline_entry*)hash_map_insert(map, &entry->key, &entry->entry)) &&
             new_entry->data.blob == entry->data.blob)
     {
-        pipeline_library->total_name_table_size += d3d12_cached_pipeline_entry_name_table_size(entry);
-        pipeline_library->total_blob_size += align(entry->data.blob_length, VKD3D_PIPELINE_BLOB_ALIGN);
+        vkd3d_pipeline_library_add_size_atomic(&pipeline_library->total_name_table_size,
+                d3d12_cached_pipeline_entry_name_table_size(entry));
+        vkd3d_pipeline_library_add_size_atomic(&pipeline_library->total_blob_size,
+                align(entry->data.blob_length, VKD3D_PIPELINE_BLOB_ALIGN));
         return true;
     }
     else
@@ -796,8 +817,10 @@ static bool d3d12_pipeline_library_insert_hash_map_blob_internal(struct d3d12_pi
     if ((new_entry = (const struct vkd3d_cached_pipeline_entry*)hash_map_insert(map, &entry->key, &entry->entry)) &&
             new_entry->data.blob == entry->data.blob)
     {
-        pipeline_library->total_name_table_size += d3d12_cached_pipeline_entry_name_table_size(entry);
-        pipeline_library->total_blob_size += align(entry->data.blob_length, VKD3D_PIPELINE_BLOB_ALIGN);
+        vkd3d_pipeline_library_add_size_atomic(&pipeline_library->total_name_table_size,
+                d3d12_cached_pipeline_entry_name_table_size(entry));
+        vkd3d_pipeline_library_add_size_atomic(&pipeline_library->total_blob_size,
+                align(entry->data.blob_length, VKD3D_PIPELINE_BLOB_ALIGN));
         ret = true;
     }
     else
@@ -890,9 +913,74 @@ static void vkd3d_shader_code_serialize_identifier(struct d3d12_pipeline_library
     *inout_chunk = chunk;
 }
 
+struct vkd3d_spirv_raw_hash_key
+{
+    vkd3d_shader_hash_t raw_hash;
+    size_t raw_size;
+};
+
+struct vkd3d_spirv_raw_hash_entry
+{
+    struct hash_map_entry entry;
+    struct vkd3d_spirv_raw_hash_key key;
+    vkd3d_shader_hash_t varint_key_hash;
+};
+
+static uint32_t vkd3d_spirv_raw_hash_func(const void *key)
+{
+    const struct vkd3d_spirv_raw_hash_key *k = key;
+    return hash_combine(hash_uint64(k->raw_hash), hash_uint64(k->raw_size));
+}
+
+static bool vkd3d_spirv_raw_hash_compare(const void *key, const struct hash_map_entry *entry)
+{
+    const struct vkd3d_spirv_raw_hash_key *k = key;
+    const struct vkd3d_spirv_raw_hash_entry *e = (const struct vkd3d_spirv_raw_hash_entry *)entry;
+    return k->raw_hash == e->key.raw_hash && k->raw_size == e->key.raw_size;
+}
+
+static bool d3d12_pipeline_library_find_spirv_raw_hash(struct d3d12_pipeline_library *pipeline_library,
+        const struct vkd3d_spirv_raw_hash_key *key, vkd3d_shader_hash_t *varint_key_hash)
+{
+    const struct vkd3d_spirv_raw_hash_entry *e;
+    bool found = false;
+
+    if (rwlock_lock_read(&pipeline_library->internal_hashmap_mutex))
+        return false;
+
+    if ((e = (const struct vkd3d_spirv_raw_hash_entry *)hash_map_find(&pipeline_library->spirv_raw_hash_map, key)))
+    {
+        *varint_key_hash = e->varint_key_hash;
+        found = true;
+    }
+
+    rwlock_unlock_read(&pipeline_library->internal_hashmap_mutex);
+    return found;
+}
+
+static void d3d12_pipeline_library_insert_spirv_raw_hash(struct d3d12_pipeline_library *pipeline_library,
+        const struct vkd3d_spirv_raw_hash_key *key, const struct vkd3d_cached_pipeline_key *spirv_key)
+{
+    struct vkd3d_spirv_raw_hash_entry raw_entry;
+
+    if (rwlock_lock_write(&pipeline_library->internal_hashmap_mutex))
+        return;
+
+    /* Only cache the mapping if the referenced SPIR-V blob actually exists in spirv_cache_map. */
+    if (hash_map_find(&pipeline_library->spirv_cache_map, spirv_key))
+    {
+        memset(&raw_entry, 0, sizeof(raw_entry));
+        raw_entry.key = *key;
+        raw_entry.varint_key_hash = spirv_key->internal_key_hash;
+        hash_map_insert(&pipeline_library->spirv_raw_hash_map, &raw_entry.key, &raw_entry.entry);
+    }
+
+    rwlock_unlock_write(&pipeline_library->internal_hashmap_mutex);
+}
+
 static void vkd3d_shader_code_serialize_referenced(struct d3d12_pipeline_library *pipeline_library,
         const struct vkd3d_shader_code *code,
-        VkShaderStageFlagBits stage, size_t varint_size,
+        VkShaderStageFlagBits stage,
         struct vkd3d_pipeline_blob_chunk **inout_chunk)
 {
     struct vkd3d_pipeline_blob_chunk *chunk = *inout_chunk;
@@ -901,55 +989,68 @@ static void vkd3d_shader_code_serialize_referenced(struct d3d12_pipeline_library
     struct vkd3d_pipeline_blob_internal *internal;
     struct vkd3d_pipeline_blob_chunk_link *link;
     struct vkd3d_cached_pipeline_entry entry;
+    struct vkd3d_spirv_raw_hash_key raw_key;
     struct vkd3d_shader_code blob;
+    vkd3d_shader_hash_t link_hash;
     size_t wrapped_varint_size;
+    size_t varint_size;
 
     if (code->size && !(code->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED))
     {
-        entry.key.name_length = 0;
-        entry.key.name = NULL;
-        entry.data.is_new = 1;
-        entry.data.state = NULL;
+        raw_key.raw_hash = vkd3d_shader_hash(code);
+        raw_key.raw_size = code->size;
 
-        wrapped_varint_size = sizeof(struct vkd3d_pipeline_blob_chunk_spirv) + varint_size;
-        entry.data.blob_length = sizeof(*internal) + wrapped_varint_size;
-        internal = vkd3d_malloc(entry.data.blob_length);
-
-        spirv = CAST_CHUNK_DATA(internal, spirv);
-        spirv->compressed_spirv_size = varint_size;
-        spirv->decompressed_spirv_size = code->size;
-        vkd3d_encode_varint(spirv->data, code->code, code->size / sizeof(uint32_t));
-
-        entry.data.blob = internal;
-        blob.code = spirv->data;
-        blob.size = varint_size;
-        entry.key.internal_key_hash = vkd3d_shader_hash(&blob);
-
-        /* In stream archives, checksums are handled at the outer layer, just ignore them here. */
-        if (!pipeline_library || !(pipeline_library->flags & VKD3D_PIPELINE_LIBRARY_FLAG_STREAM_ARCHIVE))
-            internal->checksum = vkd3d_pipeline_blob_compute_data_checksum(internal->data, wrapped_varint_size);
-        else
-            internal->checksum = 0;
-
-        /* For duplicate, we won't insert. Just free the blob. */
-        if (!d3d12_pipeline_library_insert_hash_map_blob_internal(pipeline_library,
-                &pipeline_library->spirv_cache_map, &entry))
+        if (!d3d12_pipeline_library_find_spirv_raw_hash(pipeline_library, &raw_key, &link_hash))
         {
-            vkd3d_free(internal);
-        }
-        else if (pipeline_library->disk_cache_listener)
-        {
-            vkd3d_pipeline_library_disk_cache_notify_blob_insert(pipeline_library->disk_cache_listener,
-                    entry.key.internal_key_hash,
-                    VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_SPIRV,
-                    entry.data.blob, entry.data.blob_length);
+            entry.key.name_length = 0;
+            entry.key.name = NULL;
+            entry.data.is_new = 1;
+            entry.data.state = NULL;
+
+            varint_size = vkd3d_compute_size_varint(code->code, code->size / sizeof(uint32_t));
+            wrapped_varint_size = sizeof(struct vkd3d_pipeline_blob_chunk_spirv) + varint_size;
+            entry.data.blob_length = sizeof(*internal) + wrapped_varint_size;
+            internal = vkd3d_malloc(entry.data.blob_length);
+
+            spirv = CAST_CHUNK_DATA(internal, spirv);
+            spirv->compressed_spirv_size = varint_size;
+            spirv->decompressed_spirv_size = code->size;
+            vkd3d_encode_varint(spirv->data, code->code, code->size / sizeof(uint32_t));
+
+            entry.data.blob = internal;
+            blob.code = spirv->data;
+            blob.size = varint_size;
+            entry.key.internal_key_hash = vkd3d_shader_hash(&blob);
+            link_hash = entry.key.internal_key_hash;
+
+            /* In stream archives, checksums are handled at the outer layer, just ignore them here. */
+            if (!pipeline_library || !(pipeline_library->flags & VKD3D_PIPELINE_LIBRARY_FLAG_STREAM_ARCHIVE))
+                internal->checksum = vkd3d_pipeline_blob_compute_data_checksum(internal->data, wrapped_varint_size);
+            else
+                internal->checksum = 0;
+
+            /* For duplicate, we won't insert. Just free the blob. */
+            if (!d3d12_pipeline_library_insert_hash_map_blob_internal(pipeline_library,
+                    &pipeline_library->spirv_cache_map, &entry))
+            {
+                vkd3d_free(internal);
+            }
+            else if (pipeline_library->disk_cache_listener)
+            {
+                vkd3d_pipeline_library_disk_cache_notify_blob_insert(pipeline_library->disk_cache_listener,
+                        entry.key.internal_key_hash,
+                        VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_SPIRV,
+                        entry.data.blob, entry.data.blob_length);
+            }
+
+            d3d12_pipeline_library_insert_spirv_raw_hash(pipeline_library, &raw_key, &entry.key);
         }
 
         chunk->type = VKD3D_PIPELINE_BLOB_CHUNK_TYPE_VARINT_SPIRV_LINK | (stage << VKD3D_PIPELINE_BLOB_CHUNK_INDEX_SHIFT);
         chunk->size = sizeof(*link);
 
         link = CAST_CHUNK_DATA(chunk, link);
-        link->hash = entry.key.internal_key_hash;
+        link->hash = link_hash;
         chunk = finish_and_iterate_blob_chunk(chunk);
 
         /* Store meta information for SPIR-V. */
@@ -1018,7 +1119,7 @@ static VkResult vkd3d_serialize_pipeline_state_inline(const struct d3d12_pipelin
 
 static VkResult vkd3d_serialize_pipeline_state_referenced(struct d3d12_pipeline_library *pipeline_library,
         const struct d3d12_pipeline_state *state, struct vkd3d_pipeline_blob_chunk *chunk,
-        size_t vk_pipeline_cache_size, const size_t *varint_size)
+        size_t vk_pipeline_cache_size)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
     struct vkd3d_pipeline_blob_internal *internal;
@@ -1037,7 +1138,8 @@ static VkResult vkd3d_serialize_pipeline_state_referenced(struct d3d12_pipeline_
     if (state->vk_pso_cache && (pipeline_library->flags & VKD3D_PIPELINE_LIBRARY_FLAG_SAVE_PSO_BLOB))
     {
         entry.data.blob_length = sizeof(*internal) + vk_pipeline_cache_size;
-        internal = vkd3d_malloc(entry.data.blob_length);
+        if (!(internal = vkd3d_malloc(entry.data.blob_length)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         entry.data.blob = internal;
 
         reference_size = vk_pipeline_cache_size;
@@ -1047,6 +1149,7 @@ static VkResult vkd3d_serialize_pipeline_state_referenced(struct d3d12_pipeline_
                 &reference_size, internal->data))))
         {
             FIXME("Failed to serialize pipeline cache data, vr %d.\n", vr);
+            vkd3d_free(internal);
             return vr;
         }
 
@@ -1063,7 +1166,7 @@ static VkResult vkd3d_serialize_pipeline_state_referenced(struct d3d12_pipeline_
 
         /* In stream archives, checksums are handled at the outer layer, just ignore them here. */
         if (!pipeline_library || !(pipeline_library->flags & VKD3D_PIPELINE_LIBRARY_FLAG_STREAM_ARCHIVE))
-            internal->checksum = vkd3d_pipeline_blob_compute_data_checksum(blob.code, blob.size);
+            internal->checksum = hash_uint64(entry.key.internal_key_hash);
         else
             internal->checksum = 0;
 
@@ -1098,15 +1201,13 @@ static VkResult vkd3d_serialize_pipeline_state_referenced(struct d3d12_pipeline_
             for (i = 0; i < state->graphics.stage_count; i++)
             {
                 vkd3d_shader_code_serialize_referenced(pipeline_library,
-                        &state->graphics.code[i], state->graphics.stages[i].stage,
-                        varint_size[i], &chunk);
+                        &state->graphics.code[i], state->graphics.stages[i].stage, &chunk);
             }
         }
         else if (d3d12_pipeline_state_is_compute(state))
         {
             vkd3d_shader_code_serialize_referenced(pipeline_library,
-                    &state->compute.code, VK_SHADER_STAGE_COMPUTE_BIT,
-                    varint_size[0], &chunk);
+                    &state->compute.code, VK_SHADER_STAGE_COMPUTE_BIT, &chunk);
         }
     }
 
@@ -1180,13 +1281,13 @@ VkResult vkd3d_serialize_pipeline_state(struct d3d12_pipeline_library *pipeline_
             for (i = 0; i < state->graphics.stage_count; i++)
             {
                 vk_blob_size += vkd3d_shader_code_compute_serialized_size(&state->graphics.code[i],
-                        need_blob_sizes ? &varint_size[i] : NULL, !pipeline_library);
+                        !pipeline_library ? &varint_size[i] : NULL, !pipeline_library);
             }
         }
         else if (d3d12_pipeline_state_is_compute(state))
         {
             vk_blob_size += vkd3d_shader_code_compute_serialized_size(&state->compute.code,
-                    need_blob_sizes ? &varint_size[0] : NULL, !pipeline_library);
+                    !pipeline_library ? &varint_size[0] : NULL, !pipeline_library);
         }
     }
 
@@ -1248,7 +1349,7 @@ VkResult vkd3d_serialize_pipeline_state(struct d3d12_pipeline_library *pipeline_
         if (pipeline_library)
         {
             vkd3d_serialize_pipeline_state_referenced(pipeline_library, state, chunk,
-                    vk_blob_size_pipeline_cache, varint_size);
+                    vk_blob_size_pipeline_cache);
         }
         else
         {
@@ -1449,6 +1550,7 @@ static void d3d12_pipeline_library_cleanup(struct d3d12_pipeline_library *pipeli
     d3d12_pipeline_library_cleanup_map(&pipeline_library->pso_map);
     d3d12_pipeline_library_cleanup_map(&pipeline_library->driver_cache_map);
     d3d12_pipeline_library_cleanup_map(&pipeline_library->spirv_cache_map);
+    hash_map_free(&pipeline_library->spirv_raw_hash_map);
 
     d3d_destruction_notifier_free(&pipeline_library->destruction_notifier);
     vkd3d_private_store_destroy(&pipeline_library->private_store);
@@ -1616,12 +1718,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_pipeline_library_StorePipeline(d3d12_pipe
         return E_INVALIDARG;
     }
 
+    rwlock_unlock_read(&pipeline_library->mutex);
+
     /* We need to allocate persistent storage for the name */
     if (!(new_name = vkd3d_malloc(entry.key.name_length)))
-    {
-        rwlock_unlock_read(&pipeline_library->mutex);
         return E_OUTOFMEMORY;
-    }
 
     memcpy(new_name, name, entry.key.name_length);
     entry.key.name = new_name;
@@ -1629,14 +1730,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_pipeline_library_StorePipeline(d3d12_pipe
     if (FAILED(vr = vkd3d_serialize_pipeline_state(pipeline_library, pipeline_state, &entry.data.blob_length, NULL)))
     {
         vkd3d_free(new_name);
-        rwlock_unlock_read(&pipeline_library->mutex);
         return hresult_from_vk_result(vr);
     }
 
     if (!(new_blob = vkd3d_malloc(entry.data.blob_length)))
     {
         vkd3d_free(new_name);
-        rwlock_unlock_read(&pipeline_library->mutex);
         return E_OUTOFMEMORY;
     }
 
@@ -1644,11 +1743,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_pipeline_library_StorePipeline(d3d12_pipe
     {
         vkd3d_free(new_name);
         vkd3d_free(new_blob);
-        rwlock_unlock_read(&pipeline_library->mutex);
         return hresult_from_vk_result(vr);
     }
-
-    rwlock_unlock_read(&pipeline_library->mutex);
 
     entry.data.blob = new_blob;
     entry.data.is_new = 1;
@@ -1852,7 +1948,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_pipeline_library_LoadComputePipeline(d3d1
 
 static size_t d3d12_pipeline_library_get_aligned_name_table_size(struct d3d12_pipeline_library *pipeline_library)
 {
-    return align(pipeline_library->total_name_table_size, VKD3D_PIPELINE_BLOB_ALIGN);
+    return align(vkd3d_atomic_size_load_explicit(&pipeline_library->total_name_table_size, vkd3d_memory_order_relaxed),
+            VKD3D_PIPELINE_BLOB_ALIGN);
 }
 
 static size_t d3d12_pipeline_library_get_serialized_size(struct d3d12_pipeline_library *pipeline_library)
@@ -1868,7 +1965,7 @@ static size_t d3d12_pipeline_library_get_serialized_size(struct d3d12_pipeline_l
     total_size += sizeof(struct vkd3d_serialized_pipeline_toc_entry) * pipeline_library->spirv_cache_map.used_count;
     total_size += sizeof(struct vkd3d_serialized_pipeline_toc_entry) * pipeline_library->driver_cache_map.used_count;
     total_size += d3d12_pipeline_library_get_aligned_name_table_size(pipeline_library);
-    total_size += pipeline_library->total_blob_size;
+    total_size += vkd3d_atomic_size_load_explicit(&pipeline_library->total_blob_size, vkd3d_memory_order_relaxed);
 
     return total_size;
 }
@@ -2547,6 +2644,8 @@ static HRESULT d3d12_pipeline_library_init(struct d3d12_pipeline_library *pipeli
 
     hash_map_init(&pipeline_library->spirv_cache_map, vkd3d_cached_pipeline_hash_internal,
             vkd3d_cached_pipeline_compare_internal, sizeof(struct vkd3d_cached_pipeline_entry));
+    hash_map_init(&pipeline_library->spirv_raw_hash_map, vkd3d_spirv_raw_hash_func,
+            vkd3d_spirv_raw_hash_compare, sizeof(struct vkd3d_spirv_raw_hash_entry));
     hash_map_init(&pipeline_library->driver_cache_map, vkd3d_cached_pipeline_hash_internal,
             vkd3d_cached_pipeline_compare_internal, sizeof(struct vkd3d_cached_pipeline_entry));
     hash_map_init(&pipeline_library->pso_map,
@@ -2575,7 +2674,7 @@ static HRESULT d3d12_pipeline_library_init(struct d3d12_pipeline_library *pipeli
         INFO("Creating empty pipeline library.\n");
 
     if (FAILED(hr = vkd3d_private_store_init(&pipeline_library->private_store)))
-        goto cleanup_mutex;
+        goto cleanup_hash_map;
 
     d3d_destruction_notifier_init(&pipeline_library->destruction_notifier, (IUnknown*)&pipeline_library->ID3D12PipelineLibrary_iface);
     d3d12_device_add_ref(pipeline_library->device = device);
@@ -2584,8 +2683,9 @@ static HRESULT d3d12_pipeline_library_init(struct d3d12_pipeline_library *pipeli
 cleanup_hash_map:
     hash_map_free(&pipeline_library->pso_map);
     hash_map_free(&pipeline_library->spirv_cache_map);
+    hash_map_free(&pipeline_library->spirv_raw_hash_map);
     hash_map_free(&pipeline_library->driver_cache_map);
-cleanup_mutex:
+    rwlock_destroy(&pipeline_library->internal_hashmap_mutex);
     rwlock_destroy(&pipeline_library->mutex);
     return hr;
 }

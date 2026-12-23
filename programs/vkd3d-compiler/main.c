@@ -154,6 +154,8 @@ int main(int argc, char **argv)
     struct options options;
     HRESULT hr;
 
+    memset(&spirv, 0, sizeof(spirv));
+
     if (!parse_command_line(argc, argv, &options))
     {
         print_usage(argv[0]);

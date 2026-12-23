@@ -23,6 +23,7 @@
 #include "vkd3d_shader_private.h"
 #include "vkd3d_utf8.h"
 #include "vkd3d_string.h"
+#include "hashmap.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <dxil_spirv_c.h>
@@ -803,6 +804,9 @@ static bool vkd3d_dxil_converter_can_use_soft_float_fp16_conv(
      * we rely on the default behavior instead to avoid leaking FP16 denorm state into FP32. */
 
     unsigned int i;
+    if (!compiler_args)
+        return true;
+
     for (i = 0; i < compiler_args->target_extension_count; i++)
         if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_SUPPORT_FP16_DENORM_PRESERVE ||
             compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_SUPPORT_FP16_DENORM_PRESERVE_DEFAULT)
@@ -821,7 +825,7 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     dxil_spv_option_float8_support float8 = {{ DXIL_SPV_OPTION_FLOAT8_SUPPORT }};
     unsigned int i, j, max_tess_factor;
 
-    if (!vkd3d_dxil_converter_can_use_soft_float_fp16_conv(compiler_args))
+    if (compiler_args && !vkd3d_dxil_converter_can_use_soft_float_fp16_conv(compiler_args))
         quirks &= ~VKD3D_SHADER_QUIRK_FORCE_DENORM_LEGACY_FP16_CONVERSIONS;
 
     if (!vkd3d_dxil_converter_set_quirks(converter, shader_interface_info, quirks))
@@ -1027,18 +1031,7 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
             WARN("dxil-spirv does not support SHADER_SOURCE_FILE.\n");
     }
 
-    {
-        const struct dxil_spv_option_precise_control helper =
-                { { DXIL_SPV_OPTION_PRECISE_CONTROL },
-                    (quirks & VKD3D_SHADER_QUIRK_FORCE_NOCONTRACT_MATH) ? DXIL_SPV_TRUE : DXIL_SPV_FALSE,
-                    DXIL_SPV_FALSE };
-        if (dxil_spv_converter_add_option(converter, &helper.base) != DXIL_SPV_SUCCESS)
-        {
-            WARN("dxil-spirv does not support PRECISE_CONTROL.\n");
-            return VKD3D_ERROR_NOT_IMPLEMENTED;
-        }
-    }
-
+    if (compiler_args)
     {
         const struct dxil_spv_option_subgroup_properties helper =
                 { { DXIL_SPV_OPTION_SUBGROUP_PROPERTIES },
@@ -1742,7 +1735,7 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
         spirv->meta.flags |= VKD3D_SHADER_META_FLAG_ALLOW_WAVE32;
     }
 
-    if (compiler_args->promote_wave_size_heuristics)
+    if (compiler_args && compiler_args->promote_wave_size_heuristics)
     {
         dxil_spv_converter_get_compute_heuristic_min_wave_size(converter, &heuristic_min_wave_size);
         dxil_spv_converter_get_compute_heuristic_max_wave_size(converter, &heuristic_max_wave_size);
@@ -1818,8 +1811,8 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
 
     dxil_spv_set_thread_log_callback(vkd3d_dxil_log_callback, NULL);
 
+    hash = spirv->meta.hash == 0 ? vkd3d_shader_hash(dxil) : spirv->meta.hash;
     memset(&spirv->meta, 0, sizeof(spirv->meta));
-    hash = vkd3d_shader_hash(dxil);
     spirv->meta.hash = hash;
 
     /* For user provided (not mangled) export names, just inherit that name. */
@@ -2381,6 +2374,33 @@ end:
     return ret;
 }
 
+struct vkd3d_dxil_rdat_name_entry
+{
+    struct hash_map_entry entry;
+    const char *name;
+    unsigned int index;
+};
+
+static uint32_t vkd3d_dxil_rdat_name_hash(const void *key)
+{
+    const char *str = key;
+    uint32_t hash = 2166136261u;
+
+    while (*str)
+    {
+        hash ^= (uint8_t)*str++;
+        hash *= 16777619u;
+    }
+
+    return hash;
+}
+
+static bool vkd3d_dxil_rdat_name_compare(const void *key, const struct hash_map_entry *entry)
+{
+    const struct vkd3d_dxil_rdat_name_entry *rdat_entry = (const struct vkd3d_dxil_rdat_name_entry *)entry;
+    return strcmp((const char *)key, rdat_entry->name) == 0;
+}
+
 int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
         const D3D12_DXIL_LIBRARY_DESC *library_desc,
         unsigned int identifier,
@@ -2392,13 +2412,13 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
     struct vkd3d_shader_library_entry_point new_entry;
     struct vkd3d_shader_library_subobject *subobject;
     dxil_spv_parsed_blob blob = NULL;
-    struct vkd3d_shader_code code;
+    struct hash_map rdat_name_map = { 0 };
+    bool use_rdat_map = false;
     dxil_spv_rdat_subobject sub;
     dxil_spv_shader_stage stage;
     const char *demangled_entry;
     const char *mangled_entry;
     char *ascii_entry = NULL;
-    vkd3d_shader_hash_t hash;
     unsigned int count, i, j;
     unsigned int rdat_count;
     int ret = VKD3D_OK;
@@ -2408,11 +2428,17 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
     memset(&new_entry, 0, sizeof(new_entry));
     dxil_spv_begin_thread_allocator_context();
 
-    memset(&code, 0, sizeof(code));
-    code.code = library_desc->DXILLibrary.pShaderBytecode;
-    code.size = library_desc->DXILLibrary.BytecodeLength;
-    hash = vkd3d_shader_hash(&code);
-    vkd3d_shader_dump_shader(hash, &code, "lib.dxil");
+    if (vkd3d_shader_dump_enabled())
+    {
+        struct vkd3d_shader_code code;
+        vkd3d_shader_hash_t hash;
+
+        memset(&code, 0, sizeof(code));
+        code.code = library_desc->DXILLibrary.pShaderBytecode;
+        code.size = library_desc->DXILLibrary.BytecodeLength;
+        hash = vkd3d_shader_hash(&code);
+        vkd3d_shader_dump_shader(hash, &code, "lib.dxil");
+    }
 
     if (dxil_spv_parse_dxil_blob(
             library_desc->DXILLibrary.pShaderBytecode,
@@ -2427,6 +2453,26 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
 
     if (library_desc->NumExports)
     {
+        if (rdat_count > 8)
+        {
+            hash_map_init(&rdat_name_map, vkd3d_dxil_rdat_name_hash, vkd3d_dxil_rdat_name_compare,
+                    sizeof(struct vkd3d_dxil_rdat_name_entry));
+            use_rdat_map = true;
+            for (j = 0; j < rdat_count; j++)
+            {
+                struct vkd3d_dxil_rdat_name_entry rdat_entry;
+                dxil_spv_parsed_blob_get_rdat_subobject(blob, j, &sub);
+                rdat_entry.name = sub.subobject_name;
+                rdat_entry.index = j;
+                if (!hash_map_insert(&rdat_name_map, sub.subobject_name, &rdat_entry.entry))
+                {
+                    hash_map_free(&rdat_name_map);
+                    use_rdat_map = false;
+                    break;
+                }
+            }
+        }
+
         for (i = 0; i < library_desc->NumExports; i++)
         {
             if (library_desc->pExports[i].ExportToRename)
@@ -2435,12 +2481,29 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
                 ascii_entry = vkd3d_strdup_w_utf8(library_desc->pExports[i].Name, 0);
 
             /* An export can point to a subobject or an entry point. */
-            for (j = 0; j < rdat_count; j++)
+            if (use_rdat_map)
             {
-                dxil_spv_parsed_blob_get_rdat_subobject(blob, j, &sub);
-                /* Subobject names are not mangled. */
-                if (strcmp(sub.subobject_name, ascii_entry) == 0)
-                    break;
+                const struct vkd3d_dxil_rdat_name_entry *rdat_entry;
+                rdat_entry = (const struct vkd3d_dxil_rdat_name_entry *)hash_map_find(&rdat_name_map, ascii_entry);
+                if (rdat_entry)
+                {
+                    j = rdat_entry->index;
+                    dxil_spv_parsed_blob_get_rdat_subobject(blob, j, &sub);
+                }
+                else
+                {
+                    j = rdat_count;
+                }
+            }
+            else
+            {
+                for (j = 0; j < rdat_count; j++)
+                {
+                    dxil_spv_parsed_blob_get_rdat_subobject(blob, j, &sub);
+                    /* Subobject names are not mangled. */
+                    if (strcmp(sub.subobject_name, ascii_entry) == 0)
+                        break;
+                }
             }
 
             if (j < rdat_count)
@@ -2507,6 +2570,13 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
             goto end;
         }
 
+        if (count && !vkd3d_array_reserve((void **)entry_points, entry_point_size,
+                *entry_point_count + count, sizeof(new_entry)))
+        {
+            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+            goto end;
+        }
+
         for (i = 0; i < count; i++)
         {
             dxil_spv_parsed_blob_get_entry_point_name(blob, i, &mangled_entry);
@@ -2541,8 +2611,6 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
                             vkd3d_shader_dxil_dup_node_output(&new_entry, &node_output_data);
             }
 
-            vkd3d_array_reserve((void**)entry_points, entry_point_size,
-                    *entry_point_count + 1, sizeof(new_entry));
             (*entry_points)[(*entry_point_count)++] = new_entry;
             memset(&new_entry, 0, sizeof(new_entry));
         }
@@ -2564,6 +2632,8 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
     }
 
 end:
+    if (use_rdat_map)
+        hash_map_free(&rdat_name_map);
     vkd3d_free(ascii_entry);
     vkd3d_free(new_entry.mangled_entry_point);
     vkd3d_free(new_entry.plain_entry_point);

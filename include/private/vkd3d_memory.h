@@ -55,8 +55,17 @@ static inline void vkd3d_free(void *ptr)
     free(ptr);
 }
 
-bool vkd3d_array_reserve(void **elements, size_t *capacity,
+bool vkd3d_array_reserve_slow(void **elements, size_t *capacity,
         size_t element_count, size_t element_size);
+
+static inline bool vkd3d_array_reserve(void **elements, size_t *capacity,
+        size_t element_count, size_t element_size)
+{
+    if (VKD3D_EXPECT_TRUE(element_count <= *capacity))
+        return true;
+
+    return vkd3d_array_reserve_slow(elements, capacity, element_count, element_size);
+}
 
 static inline void *vkd3d_malloc_aligned(size_t size, size_t alignment)
 {

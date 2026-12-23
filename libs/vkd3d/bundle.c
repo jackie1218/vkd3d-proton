@@ -33,13 +33,24 @@ static void *d3d12_bundle_allocator_alloc_chunk_data(struct d3d12_bundle_allocat
 
     size = align(size, VKD3D_BUNDLE_COMMAND_ALIGNMENT);
 
-    if (allocator->chunks_count)
+    if (allocator->current_chunk_index < allocator->chunks_count)
     {
-        chunk = allocator->chunks[allocator->chunks_count - 1];
+        chunk = allocator->chunks[allocator->current_chunk_index];
         chunk_offset = allocator->chunk_offset;
+
+        if (chunk_offset + size > VKD3D_BUNDLE_CHUNK_SIZE)
+        {
+            allocator->current_chunk_index++;
+            allocator->chunk_offset = chunk_offset = 0;
+
+            if (allocator->current_chunk_index < allocator->chunks_count)
+                chunk = allocator->chunks[allocator->current_chunk_index];
+            else
+                chunk = NULL;
+        }
     }
 
-    if (!chunk || chunk_offset + size > VKD3D_BUNDLE_CHUNK_SIZE)
+    if (!chunk)
     {
         if (!vkd3d_array_reserve((void **)&allocator->chunks, &allocator->chunks_size,
                 allocator->chunks_count + 1, sizeof(*allocator->chunks)))
@@ -67,6 +78,7 @@ static void d3d12_bundle_allocator_free_chunks(struct d3d12_bundle_allocator *al
     allocator->chunks = NULL;
     allocator->chunks_size = 0;
     allocator->chunks_count = 0;
+    allocator->current_chunk_index = 0;
     allocator->chunk_offset = 0;
 }
 
@@ -190,7 +202,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_bundle_allocator_Reset(ID3D12CommandAlloc
         bundle->tail = NULL;
     }
 
-    d3d12_bundle_allocator_free_chunks(allocator);
+    allocator->current_chunk_index = 0;
+    allocator->chunk_offset = 0;
     return S_OK;
 }
 

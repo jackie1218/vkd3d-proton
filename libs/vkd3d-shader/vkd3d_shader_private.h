@@ -67,6 +67,7 @@ int shader_parse_patch_constant_signature(const void *dxbc, size_t dxbc_length,
 
 void vkd3d_compute_dxbc_checksum(const void *dxbc, size_t size, uint32_t checksum[4]);
 
+bool vkd3d_shader_dump_enabled(void);
 void vkd3d_shader_dump_spirv_shader(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader);
 void vkd3d_shader_dump_spirv_shader_export(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader,
         const char *export);

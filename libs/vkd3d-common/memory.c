@@ -21,7 +21,7 @@
 
 #include "vkd3d_memory.h"
 
-bool vkd3d_array_reserve(void **elements, size_t *capacity, size_t element_count, size_t element_size)
+bool vkd3d_array_reserve_slow(void **elements, size_t *capacity, size_t element_count, size_t element_size)
 {
     size_t new_capacity, max_capacity;
     void *new_elements;

@@ -79,23 +79,27 @@
     _mm_store_si128((__m128i *)(dst), a); \
 } while(0)
 
-static inline void vkd3d_memcpy_aligned_non_temporal(void *dst_, const void *src_, size_t size)
+static inline void vkd3d_memcpy_aligned_non_temporal(void * restrict dst_, const void * restrict src_, size_t size)
 {
-    const uint8_t *src = src_;
-    uint8_t *dst = dst_;
-    size_t i;
+    const uint8_t * restrict src = src_;
+    uint8_t * restrict dst = dst_;
+    size_t i = 0;
 
-    for (i = 0; i < size; i += 16)
+    for (; i + 64 <= size; i += 64)
+        vkd3d_memcpy_aligned_64_non_temporal(dst + i, src + i);
+    for (; i < size; i += 16)
         vkd3d_memcpy_aligned_16_non_temporal(dst + i, src + i);
 }
 
-static inline void vkd3d_memcpy_aligned_cached(void *dst_, const void *src_, size_t size)
+static inline void vkd3d_memcpy_aligned_cached(void * restrict dst_, const void * restrict src_, size_t size)
 {
-    const uint8_t *src = src_;
-    uint8_t *dst = dst_;
-    size_t i;
+    const uint8_t * restrict src = src_;
+    uint8_t * restrict dst = dst_;
+    size_t i = 0;
 
-    for (i = 0; i < size; i += 16)
+    for (; i + 64 <= size; i += 64)
+        vkd3d_memcpy_aligned_64_cached(dst + i, src + i);
+    for (; i < size; i += 16)
         vkd3d_memcpy_aligned_16_cached(dst + i, src + i);
 }
 

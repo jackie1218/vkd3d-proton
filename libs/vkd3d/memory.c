@@ -401,7 +401,8 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
     {
         const struct vkd3d_memory_transfer_info *transfer = &queue->transfers[i];
 
-        if (vkd3d_memory_transfer_queue_transfer_overlaps(&queue->transfers[last_barrier], transfer))
+        if (queue->has_non_clear_transfers &&
+                vkd3d_memory_transfer_queue_transfer_overlaps(&queue->transfers[last_barrier], transfer))
         {
             VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_barrier));
 
@@ -534,10 +535,15 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
     /* Stall future submissions on other queues until the clear has finished */
     vkd3d_add_wait_to_all_queues(queue->device, queue->vk_semaphore, queue->next_signal_value);
 
-    /* Keep next_signal always one ahead of the last signaled value */
-    queue->next_signal_value += 1;
+    /* Keep next_signal always one ahead of the last signaled value.
+     * Release-store next_signal_value and transfer_count ONLY AFTER vkd3d_add_wait_to_all_queues
+     * so lock-free readers observing transfer_count == 0 or advanced next_signal_value also
+     * observe the installed queue waits. */
+    vkd3d_atomic_uint64_store_explicit(&queue->next_signal_value,
+            queue->next_signal_value + 1, vkd3d_memory_order_release);
     queue->num_bytes_pending = 0;
-    queue->transfer_count = 0;
+    queue->has_non_clear_transfers = false;
+    vkd3d_atomic_size_store_explicit(&queue->transfer_count, 0, vkd3d_memory_order_release);
     queue->command_buffer_index += 1;
     queue->command_buffer_index %= VKD3D_MEMORY_TRANSFER_COMMAND_BUFFER_COUNT;
     return S_OK;
@@ -546,6 +552,9 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
 HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue)
 {
     HRESULT hr;
+
+    if (!vkd3d_atomic_size_load_explicit(&queue->transfer_count, vkd3d_memory_order_acquire))
+        return S_OK;
 
     pthread_mutex_lock(&queue->mutex);
     hr = vkd3d_memory_transfer_queue_flush_locked(queue);
@@ -565,10 +574,16 @@ static void vkd3d_memory_transfer_queue_execute_transfer_locked(struct vkd3d_mem
         return;
     }
 
-    memcpy(&queue->transfers[queue->transfer_count++], transfer, sizeof(*transfer));
+    memcpy(&queue->transfers[queue->transfer_count], transfer, sizeof(*transfer));
+
+    if (transfer->op != VKD3D_MEMORY_TRANSFER_OP_CLEAR_ALLOCATION)
+        queue->has_non_clear_transfers = true;
 
     if (transfer->vk_buffer)
         queue->num_bytes_pending += transfer->vk_buffer_size;
+
+    vkd3d_atomic_size_store_explicit(&queue->transfer_count,
+            queue->transfer_count + 1, vkd3d_memory_order_release);
 
     if (queue->num_bytes_pending >= VKD3D_MEMORY_TRANSFER_QUEUE_MAX_PENDING_BYTES)
         vkd3d_memory_transfer_queue_flush_locked(queue);
@@ -641,44 +656,48 @@ HRESULT vkd3d_memory_transfer_queue_build_empty_rtas(struct vkd3d_memory_transfe
 bool vkd3d_memory_transfer_queue_poll_allocation_idle(struct vkd3d_memory_transfer_queue *queue,
         const struct vkd3d_memory_allocation *allocation)
 {
-    bool ret;
     assert(allocation->clear_semaphore_value);
-    pthread_mutex_lock(&queue->mutex);
     /* If we haven't performed any ExecuteCommandLists calls since resource was created,
      * we can prove that the resource cannot possibly be used in a current submit.
      * The only case where that could happen is a case of use-before-alloc scenarios which is a very theoretical hole,
      * but our idea of doing clear submits breaks down in that world anyway. */
-    ret = allocation->clear_semaphore_value == queue->next_signal_value;
-    pthread_mutex_unlock(&queue->mutex);
-    return ret;
+    return allocation->clear_semaphore_value ==
+            vkd3d_atomic_uint64_load_explicit(&queue->next_signal_value, vkd3d_memory_order_acquire);
 }
 
 bool vkd3d_memory_transfer_queue_clear_in_flight(struct vkd3d_memory_transfer_queue *queue,
         const struct vkd3d_memory_allocation *allocation)
 {
-    bool ret;
-    assert(allocation->clear_semaphore_value);
-    pthread_mutex_lock(&queue->mutex);
+    uint64_t clear_value = allocation->clear_semaphore_value;
+    assert(clear_value);
+
+    if (vkd3d_atomic_uint64_load_explicit(&queue->last_known_value, vkd3d_memory_order_acquire) >= clear_value)
+        return false;
+
     /* We might be able to prove that the resource is in use by our internal clear queue.
      * In this case, it would be a stall to free the resource, which is unfortunate.
      * We can use this as a hint to ask the resource to be released in a deferred way. */
-    ret = allocation->clear_semaphore_value < queue->next_signal_value;
-    pthread_mutex_unlock(&queue->mutex);
-    if (ret)
-        ret = !vkd3d_memory_transfer_queue_wait_semaphore(queue, allocation->clear_semaphore_value, 0);
-    return ret;
+    if (clear_value < vkd3d_atomic_uint64_load_explicit(&queue->next_signal_value, vkd3d_memory_order_acquire))
+        return !vkd3d_memory_transfer_queue_wait_semaphore(queue, clear_value, 0);
+
+    return false;
 }
 
 static void vkd3d_memory_transfer_queue_wait_allocation(struct vkd3d_memory_transfer_queue *queue,
         const struct vkd3d_memory_allocation *allocation)
 {
     uint64_t wait_value = allocation->clear_semaphore_value;
+    uint64_t next_signal_value;
     size_t i;
 
     /* If the clear semaphore has been signaled to the expected value,
      * the GPU is already done clearing the allocation, and it cannot
      * be in the clear queue either, so there is nothing to do. */
-    if (vkd3d_memory_transfer_queue_wait_semaphore(queue, wait_value, 0))
+    if (vkd3d_atomic_uint64_load_explicit(&queue->last_known_value, vkd3d_memory_order_acquire) >= wait_value)
+        return;
+
+    next_signal_value = vkd3d_atomic_uint64_load_explicit(&queue->next_signal_value, vkd3d_memory_order_acquire);
+    if (wait_value < next_signal_value && vkd3d_memory_transfer_queue_wait_semaphore(queue, wait_value, 0))
         return;
 
     /* If the allocation is still in the queue, the GPU has not started
@@ -693,8 +712,12 @@ static void vkd3d_memory_transfer_queue_wait_allocation(struct vkd3d_memory_tran
                 queue->transfers[i].vk_buffer_offset == allocation->offset &&
                 queue->transfers[i].vk_buffer_size == allocation->resource.size)
         {
-            queue->transfers[i] = queue->transfers[--queue->transfer_count];
+            size_t new_count = queue->transfer_count - 1;
+            queue->transfers[i] = queue->transfers[new_count];
             queue->num_bytes_pending -= allocation->resource.size;
+            if (!new_count)
+                queue->has_non_clear_transfers = false;
+            vkd3d_atomic_size_store_explicit(&queue->transfer_count, new_count, vkd3d_memory_order_release);
             pthread_mutex_unlock(&queue->mutex);
             return;
         }
@@ -1720,6 +1743,9 @@ static void vkd3d_memory_chunk_insert_range(struct vkd3d_memory_chunk *chunk,
     chunk->free_ranges[index].offset = offset;
     chunk->free_ranges[index].length = length;
     chunk->free_ranges_count++;
+
+    if (length > chunk->max_free_length)
+        chunk->max_free_length = length;
 }
 
 static void vkd3d_memory_chunk_remove_range(struct vkd3d_memory_chunk *chunk, size_t index)
@@ -1733,11 +1759,13 @@ static void vkd3d_memory_chunk_remove_range(struct vkd3d_memory_chunk *chunk, si
 static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chunk, const VkMemoryRequirements *memory_requirements,
         struct vkd3d_memory_allocation *allocation)
 {
+    VkDeviceSize max_length = 0, second_max_length = 0;
     struct vkd3d_memory_free_range *pick_range;
-    VkDeviceSize l_length, r_length;
+    VkDeviceSize orig_length, l_length, r_length;
+    bool exact_fit = false;
     size_t i, pick_index;
 
-    if (!chunk->free_ranges_count)
+    if (!chunk->free_ranges_count || chunk->max_free_length < memory_requirements->size)
         return E_OUTOFMEMORY;
 
     pick_index = chunk->free_ranges_count;
@@ -1747,6 +1775,16 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
     {
         struct vkd3d_memory_free_range *range = &chunk->free_ranges[i];
 
+        if (range->length > max_length)
+        {
+            second_max_length = max_length;
+            max_length = range->length;
+        }
+        else if (range->length > second_max_length)
+        {
+            second_max_length = range->length;
+        }
+
         if (range->offset + range->length < align(range->offset, memory_requirements->alignment) + memory_requirements->size)
             continue;
 
@@ -1755,6 +1793,7 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
         {
             pick_index = i;
             pick_range = range;
+            exact_fit = true;
             break;
         }
 
@@ -1768,7 +1807,10 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
     }
 
     if (!pick_range)
+    {
+        chunk->max_free_length = max_length;
         return E_OUTOFMEMORY;
+    }
 
     /* Adjust offsets and addresses of the base allocation */
     vkd3d_memory_allocation_slice(allocation, &chunk->allocation,
@@ -1777,8 +1819,9 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
     allocation->chunk = chunk;
 
     /* Remove allocated range from the free list */
+    orig_length = pick_range->length;
     l_length = allocation->offset - pick_range->offset;
-    r_length = pick_range->offset + pick_range->length
+    r_length = pick_range->offset + orig_length
             - allocation->offset - allocation->resource.size;
 
     if (l_length)
@@ -1799,6 +1842,24 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
     else
     {
         vkd3d_memory_chunk_remove_range(chunk, pick_index);
+    }
+
+    if (!chunk->free_ranges_count)
+    {
+        chunk->max_free_length = 0;
+    }
+    else if (chunk->free_ranges_count == 1)
+    {
+        chunk->max_free_length = chunk->free_ranges[0].length;
+    }
+    else if (!exact_fit)
+    {
+        VkDeviceSize remaining_max = (orig_length == max_length) ? second_max_length : max_length;
+        if (l_length > remaining_max)
+            remaining_max = l_length;
+        if (r_length > remaining_max)
+            remaining_max = r_length;
+        chunk->max_free_length = remaining_max;
     }
 
     return S_OK;
@@ -1859,12 +1920,18 @@ static void vkd3d_memory_chunk_free_range(struct vkd3d_memory_chunk *chunk, cons
             range->length += chunk->free_ranges[index].length;
             vkd3d_memory_chunk_remove_range(chunk, index);
         }
+
+        if (range->length > chunk->max_free_length)
+            chunk->max_free_length = range->length;
     }
     else if (adjacent_r)
     {
         range = &chunk->free_ranges[index];
         range->offset = allocation->offset;
         range->length += allocation->resource.size;
+
+        if (range->length > chunk->max_free_length)
+            chunk->max_free_length = range->length;
     }
     else
     {
@@ -1925,7 +1992,7 @@ static void vkd3d_memory_chunk_destroy(struct vkd3d_memory_chunk *chunk, struct 
     vkd3d_free(chunk);
 }
 
-static void vkd3d_memory_allocator_remove_chunk(struct vkd3d_memory_allocator *allocator, struct d3d12_device *device, struct vkd3d_memory_chunk *chunk)
+static void vkd3d_memory_allocator_detach_chunk(struct vkd3d_memory_allocator *allocator, struct vkd3d_memory_chunk *chunk)
 {
     size_t i;
 
@@ -1937,8 +2004,6 @@ static void vkd3d_memory_allocator_remove_chunk(struct vkd3d_memory_allocator *a
             break;
         }
     }
-
-    vkd3d_memory_chunk_destroy(chunk, device, allocator);
 }
 
 HRESULT vkd3d_memory_allocator_init(struct vkd3d_memory_allocator *allocator, struct d3d12_device *device)
@@ -2061,6 +2126,10 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
         if (!(type_mask & (1u << chunk->allocation.device_allocation.vk_memory_type)))
             continue;
 
+        /* Skip chunks that cannot possibly satisfy the request in O(1). */
+        if (chunk->max_free_length < memory_requirements->size)
+            continue;
+
         if (SUCCEEDED(hr = vkd3d_memory_chunk_allocate_range(chunk, memory_requirements, allocation)))
             return hr;
     }
@@ -2086,12 +2155,22 @@ void vkd3d_free_memory(struct d3d12_device *device, struct vkd3d_memory_allocato
 
     if (allocation->chunk)
     {
+        struct vkd3d_memory_chunk *destroy_chunk = NULL;
+
         pthread_mutex_lock(&allocator->mutex);
         vkd3d_memory_chunk_free_range(allocation->chunk, allocation);
 
         if (vkd3d_memory_chunk_is_free(allocation->chunk))
-            vkd3d_memory_allocator_remove_chunk(allocator, device, allocation->chunk);
+        {
+            destroy_chunk = allocation->chunk;
+            vkd3d_memory_allocator_detach_chunk(allocator, destroy_chunk);
+        }
         pthread_mutex_unlock(&allocator->mutex);
+
+        /* Destroy the empty chunk outside allocator->mutex so other threads are not
+         * blocked across GPU waits, VA map updates, and vkFreeMemory. */
+        if (destroy_chunk)
+            vkd3d_memory_chunk_destroy(destroy_chunk, device, allocator);
     }
     else
         vkd3d_memory_allocation_free(allocation, device, allocator);

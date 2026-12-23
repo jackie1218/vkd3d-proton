@@ -121,8 +121,8 @@ static int parse_dxbc(const char *data, size_t data_size,
         return VKD3D_ERROR_INVALID_ARGUMENT;
     }
 
-    WARN("Ignoring DXBC checksum.\n");
-    skip_dword_unknown(&ptr, 4);
+    TRACE("Ignoring DXBC checksum.\n");
+    ptr += 4 * sizeof(DWORD);
 
     read_dword(&ptr, &version);
     TRACE("version: %#x.\n", (int)version);
@@ -137,6 +137,12 @@ static int parse_dxbc(const char *data, size_t data_size,
 
     read_dword(&ptr, &chunk_count);
     TRACE("chunk count: %#x\n", (int)chunk_count);
+
+    if (!require_space(ptr - data, chunk_count, sizeof(DWORD), data_size))
+    {
+        WARN("Invalid chunk count %#x (data size %zu).\n", (int)chunk_count, data_size);
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    }
 
     for (i = 0; i < chunk_count; ++i)
     {
@@ -165,8 +171,12 @@ static int parse_dxbc(const char *data, size_t data_size,
             return VKD3D_ERROR_INVALID_ARGUMENT;
         }
 
-        if ((ret = chunk_handler(chunk_ptr, chunk_size, chunk_tag, ctx)) < 0)
+        if ((ret = chunk_handler(chunk_ptr, chunk_size, chunk_tag, ctx)) != VKD3D_OK)
+        {
+            if (ret > 0)
+                ret = VKD3D_OK;
             break;
+        }
     }
 
     return ret;
@@ -330,7 +340,7 @@ static int dxil_handler(const char *data, DWORD data_size, DWORD tag, void *cont
     {
         case TAG_DXIL:
             *(bool *)context = true;
-            break;
+            return 1;
         default:
             break;
     }
@@ -848,7 +858,7 @@ static int rts0_handler(const char *data, DWORD data_size, DWORD tag, void *cont
 
     payload->code = data;
     payload->size = data_size;
-    return VKD3D_OK;
+    return 1;
 }
 
 bool vkd3d_shader_contains_root_signature(const void *code, size_t size)

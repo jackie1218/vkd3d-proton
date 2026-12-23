@@ -66,7 +66,25 @@ void vkd3d_dbg_disable_debug_file(void);
 #define VKD3D_DBG_DISABLE_DEBUG_FILE() ((void)0)
 #endif
 
+extern uint32_t vkd3d_dbg_level[VKD3D_DBG_CHANNEL_COUNT];
+
 enum vkd3d_dbg_level vkd3d_dbg_get_level(enum vkd3d_dbg_channel channel);
+
+static inline bool vkd3d_dbg_is_enabled(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level)
+{
+    uint32_t cur_level;
+
+    if (VKD3D_EXPECT_FALSE(channel >= VKD3D_DBG_CHANNEL_COUNT))
+        cur_level = vkd3d_dbg_get_level(channel);
+    else
+    {
+        cur_level = vkd3d_atomic_uint32_load_explicit(&vkd3d_dbg_level[channel], vkd3d_memory_order_relaxed);
+        if (VKD3D_EXPECT_FALSE(cur_level == VKD3D_DBG_LEVEL_UNKNOWN))
+            cur_level = vkd3d_dbg_get_level(channel);
+    }
+
+    return cur_level >= (uint32_t)level;
+}
 
 void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level, const char *function,
         const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
@@ -83,21 +101,25 @@ const char *debugstr_w(const WCHAR *wstr);
 #define VKD3D_DBG_LOG(level) \
         do { \
         const enum vkd3d_dbg_channel vkd3d_dbg_channel = VKD3D_DBG_CHANNEL; \
-        const enum vkd3d_dbg_level vkd3d_dbg_level = VKD3D_DBG_LEVEL_##level; \
+        const enum vkd3d_dbg_level vkd3d_dbg_msg_level = VKD3D_DBG_LEVEL_##level; \
         VKD3D_DBG_PRINTF
 
 #define VKD3D_DBG_LOG_ONCE(first_time_level, level) \
         do { \
         static bool vkd3d_dbg_next_time; \
         const enum vkd3d_dbg_channel vkd3d_dbg_channel = VKD3D_DBG_CHANNEL; \
-        const enum vkd3d_dbg_level vkd3d_dbg_level = vkd3d_dbg_next_time \
-        ? VKD3D_DBG_LEVEL_##level : VKD3D_DBG_LEVEL_##first_time_level; \
-        vkd3d_dbg_next_time = true; \
+        enum vkd3d_dbg_level vkd3d_dbg_msg_level = VKD3D_DBG_LEVEL_##level; \
+        if (VKD3D_EXPECT_FALSE(!vkd3d_dbg_next_time)) \
+        { \
+            vkd3d_dbg_next_time = true; \
+            vkd3d_dbg_msg_level = VKD3D_DBG_LEVEL_##first_time_level; \
+        } \
         VKD3D_DBG_PRINTF
 
 #define VKD3D_DBG_PRINTF(...) \
         VKD3D_DBG_DISABLE_DEBUG_FILE(); \
-        vkd3d_dbg_printf(vkd3d_dbg_channel, vkd3d_dbg_level, __FUNCTION__, __VA_ARGS__); } while (0)
+        if (VKD3D_EXPECT_FALSE(vkd3d_dbg_is_enabled(vkd3d_dbg_channel, vkd3d_dbg_msg_level))) \
+            vkd3d_dbg_printf(vkd3d_dbg_channel, vkd3d_dbg_msg_level, __FUNCTION__, __VA_ARGS__); } while (0)
 
 #ifndef TRACE
 #define TRACE VKD3D_DBG_LOG(TRACE)
@@ -115,7 +137,7 @@ const char *debugstr_w(const WCHAR *wstr);
 #define INFO  VKD3D_DBG_LOG(INFO)
 
 #ifndef TRACE_ON
-#define TRACE_ON() (vkd3d_dbg_get_level(VKD3D_DBG_CHANNEL) == VKD3D_DBG_LEVEL_TRACE)
+#define TRACE_ON() vkd3d_dbg_is_enabled(VKD3D_DBG_CHANNEL, VKD3D_DBG_LEVEL_TRACE)
 #endif
 
 #define FIXME_ONCE VKD3D_DBG_LOG_ONCE(FIXME, TRACE)

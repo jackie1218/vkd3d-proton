@@ -83,12 +83,12 @@ bool vkd3d_file_delete(const char *path)
 
 FILE *vkd3d_file_open_exclusive_write(const char *path)
 {
+    FILE *file = NULL;
 #ifdef _WIN32
     /* From Fossilize. AFAIK, there is no direct way to make this work with FILE interface, so have to roundtrip
      * through jank POSIX layer.
      * wbx kinda works, but Wine warns about it, despite it working anyways.
      * Older MSVC runtimes do not support wbx. */
-    FILE *file = NULL;
     int fd;
     fd = _open(path, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL | _O_TRUNC | _O_SEQUENTIAL,
             _S_IWRITE | _S_IREAD);
@@ -99,10 +99,12 @@ FILE *vkd3d_file_open_exclusive_write(const char *path)
         if (!file)
             _close(fd);
     }
-    return file;
 #else
-    return fopen(path, "wbx");
+    file = fopen(path, "wbx");
 #endif
+    if (file)
+        setvbuf(file, NULL, _IOFBF, 64 * 1024);
+    return file;
 }
 
 void vkd3d_file_unmap(struct vkd3d_memory_mapped_file *file)
@@ -143,12 +145,12 @@ bool vkd3d_file_map_read_only(const char *path, struct vkd3d_memory_mapped_file 
     file->mapped_size = size_lo | (((uint64_t)size_hi) << 32);
 
     file_mapping = CreateFileMappingA(handle, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (file_mapping == INVALID_HANDLE_VALUE)
+    if (!file_mapping)
         goto out;
 
     file->mapped = MapViewOfFile(file_mapping, FILE_MAP_READ, 0, 0, file->mapped_size);
     CloseHandle(file_mapping);
-    file_mapping = INVALID_HANDLE_VALUE;
+    file_mapping = NULL;
     if (!file->mapped)
     {
         ERR("Failed to MapViewOfFile for %s.\n", path);
@@ -175,7 +177,10 @@ out:
     if (file->mapped != MAP_FAILED)
         file->mapped_size = stat_buf.st_size;
     else
+    {
+        file->mapped = NULL;
         goto out;
+    }
 
 out:
     if (fd >= 0)

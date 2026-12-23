@@ -134,6 +134,10 @@ struct d3d12_wg_state_object_program
     uint32_t *share_mapping;
     struct d3d12_wg_payload_expander_meta *payload_expander_meta;
 
+    struct d3d12_wg_state_object_ring gpu_input_setup_buffer;
+    VkDeviceAddress gpu_input_dividers_va;
+    VkDeviceAddress gpu_input_entry_point_mapping_va;
+
     const D3D12_NODE_ID *explicit_entry_points;
     size_t explicit_entry_point_count;
 
@@ -157,6 +161,7 @@ struct d3d12_wg_state_object_data
     struct d3d12_state_object_association *associations;
     size_t associations_size;
     size_t associations_count;
+    struct d3d12_state_object_association_index association_index;
 
     struct d3d12_root_signature **subobject_root_signatures;
     size_t subobject_root_signatures_size;
@@ -176,6 +181,9 @@ struct d3d12_wg_state_object_data
     size_t subobjects_size;
     size_t subobjects_count;
 };
+
+static void d3d12_wg_state_object_cleanup_allocation(struct d3d12_wg_state_object_ring *ring,
+        struct d3d12_device *device);
 
 static void d3d12_wg_state_object_free_programs(
         struct d3d12_wg_state_object_program *programs, size_t count, struct d3d12_device *device)
@@ -204,6 +212,7 @@ static void d3d12_wg_state_object_free_programs(
         vkd3d_free(programs[i].coalesce_dividers_or_amp);
         vkd3d_free(programs[i].share_mapping);
         vkd3d_free(programs[i].payload_expander_meta);
+        d3d12_wg_state_object_cleanup_allocation(&programs[i].gpu_input_setup_buffer, device);
     }
     vkd3d_free(programs);
 }
@@ -213,6 +222,7 @@ static void d3d12_wg_state_object_cleanup_data(
 {
     size_t i;
 
+    d3d12_state_object_association_index_cleanup(&data->association_index);
     d3d12_wg_state_object_free_programs(data->programs, data->programs_count, device);
 
     vkd3d_shader_dxil_free_library_entry_points(data->entry_points, data->entry_points_count);
@@ -2020,6 +2030,98 @@ static bool d3d12_wg_state_object_program_can_compact_broadcast_nodes(
     return can_compact;
 }
 
+static HRESULT d3d12_wg_state_object_program_init_gpu_input_setup_buffer(
+        struct d3d12_wg_state_object *object,
+        const struct d3d12_wg_state_object_data *data,
+        struct d3d12_wg_state_object_program *program)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &object->device->vk_procs;
+    VkDeviceSize dividers_aligned_size, total_size;
+    int32_t *dividers_ptr;
+    uint32_t *entry_ptr;
+    unsigned int i, j;
+    void *mapped;
+    VkResult vr;
+    HRESULT hr;
+
+    if (!program->num_pipelines)
+        return S_OK;
+
+    dividers_aligned_size = align64(program->num_pipelines * sizeof(int32_t), 64);
+    total_size = dividers_aligned_size + program->num_pipelines * sizeof(uint32_t);
+
+    if (FAILED(hr = vkd3d_create_buffer_explicit_usage(object->device,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            total_size, "workgraph-gpu-input-setup", &program->gpu_input_setup_buffer.vk_buffer)))
+        return hr;
+
+    if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(object->device,
+            program->gpu_input_setup_buffer.vk_buffer,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0,
+            &program->gpu_input_setup_buffer.allocation)))
+        return hr;
+
+    if ((vr = VK_CALL(vkMapMemory(object->device->vk_device,
+            program->gpu_input_setup_buffer.allocation.vk_memory,
+            0, VK_WHOLE_SIZE, 0, &mapped))) < 0)
+        return hresult_from_vk_result(vr);
+
+    dividers_ptr = mapped;
+    entry_ptr = void_ptr_offset(mapped, dividers_aligned_size);
+
+    for (i = 0; i < program->num_pipelines; i++)
+    {
+        const struct vkd3d_shader_node_input_data *input = data->entry_points[i].node_input;
+        int coalesce_divider_or_amp = 0;
+
+        if (input)
+        {
+            if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
+            {
+                uint32_t max_amplification =
+                        input->broadcast_grid[0] * input->broadcast_grid[1] * input->broadcast_grid[2];
+                max_amplification = min(max_amplification, MAX_AMPLIFICATION_RATE);
+                coalesce_divider_or_amp = -(int)max_amplification;
+            }
+            else if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
+                coalesce_divider_or_amp = (int)input->coalesce_factor;
+            else
+                coalesce_divider_or_amp = THREAD_COALESCE_COUNT;
+        }
+
+        entry_ptr[i] = UINT32_MAX;
+        dividers_ptr[i] = coalesce_divider_or_amp;
+    }
+
+    for (i = 0; i < program->levels[0].nodes_count; i++)
+    {
+        unsigned int node_index = program->levels[0].nodes[i];
+        entry_ptr[node_index] = i;
+    }
+
+    for (i = 0; i < program->levels[0].shared_nodes_count; i++)
+    {
+        unsigned int node_pipeline_index = program->levels[0].shared_nodes[i].node_pipeline_index;
+        unsigned int node_payload_index = program->levels[0].shared_nodes[i].node_payload_index;
+        for (j = 0; j < program->levels[0].nodes_count; j++)
+        {
+            if (node_payload_index == program->levels[0].nodes[j])
+            {
+                entry_ptr[node_pipeline_index] = j;
+                break;
+            }
+        }
+    }
+
+    VK_CALL(vkUnmapMemory(object->device->vk_device, program->gpu_input_setup_buffer.allocation.vk_memory));
+
+    program->gpu_input_setup_buffer.va = vkd3d_get_buffer_device_address(object->device,
+            program->gpu_input_setup_buffer.vk_buffer);
+    program->gpu_input_dividers_va = program->gpu_input_setup_buffer.va;
+    program->gpu_input_entry_point_mapping_va = program->gpu_input_setup_buffer.va + dividers_aligned_size;
+    return S_OK;
+}
+
 static HRESULT d3d12_wg_state_object_compile_program(
         struct d3d12_wg_state_object *object,
         struct d3d12_wg_state_object_data *data,
@@ -2116,6 +2218,9 @@ static HRESULT d3d12_wg_state_object_compile_program(
         }
     }
 
+    if (FAILED(hr = d3d12_wg_state_object_program_init_gpu_input_setup_buffer(object, data, program)))
+        return hr;
+
     vkd3d_meta_get_workgraph_workgroup_pipeline(&object->device->meta_ops,
             &program->workgroup_distributor, program->compact_broadcast_nodes_with_max_grid);
     vkd3d_meta_get_workgraph_setup_gpu_input_pipeline(&object->device->meta_ops,
@@ -2208,13 +2313,11 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     shader_interface_info.descriptor_size_sampler = d3d12_device_get_descriptor_handle_increment_size(
             object->device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
-    global_rs_assoc = d3d12_state_object_find_association(VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE,
-            data->associations, data->associations_count,
-            NULL, 0, entry, NULL);
+    global_rs_assoc = d3d12_state_object_association_index_find(&data->association_index,
+            VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE, entry, NULL);
 
-    local_rs_assoc = d3d12_state_object_find_association(VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE,
-            data->associations, data->associations_count,
-            NULL, 0, entry, NULL);
+    local_rs_assoc = d3d12_state_object_association_index_find(&data->association_index,
+            VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE, entry, NULL);
 
     /* Since we're dispatching shaders one by one, we can be very lenient with pipeline layout compat.
      * Just rebind descriptors for each dispatch. It should be fine, at least for now. */
@@ -2387,6 +2490,10 @@ static HRESULT d3d12_wg_state_object_compile_programs(
      * an entry point and non-entry point and there are overrides for dispatch parameters.
      * Many things can hopefully be resolved through spec constants of course, but we'll have to see
      * as the implementation comes together. */
+    if (!d3d12_state_object_association_index_init(&data->association_index,
+            data->associations, data->associations_count, NULL, 0))
+        return E_OUTOFMEMORY;
+
     object->modules = vkd3d_calloc(data->entry_points_count, sizeof(*object->modules));
     object->modules_count = data->entry_points_count;
 
@@ -2701,7 +2808,7 @@ static void d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
                 num_wgx[i] = node_input->broadcast_grid[i];
         }
 
-        if (list->device->vk_info.EXT_debug_utils)
+        if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
         {
             char buf[256];
             snprintf(buf, sizeof(buf), "CPU entry (static) - %s[%u]", node_input->node_id, node_input->node_array_index);
@@ -2764,7 +2871,7 @@ static void d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
         amplification /= max(desc->NumRecords, 1u);
         amplification = max(amplification, 1u);
 
-        if (list->device->vk_info.EXT_debug_utils)
+        if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
         {
             char buf[256];
             snprintf(buf, sizeof(buf), "CPU entry (amplified) - %s[%u]", node_input->node_id, node_input->node_array_index);
@@ -2786,7 +2893,7 @@ static void d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
     {
         uint32_t num_wgs_x;
 
-        if (list->device->vk_info.EXT_debug_utils)
+        if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
         {
             char buf[256];
             snprintf(buf, sizeof(buf), "CPU entry - %s[%u]", node_input->node_id, node_input->node_array_index);
@@ -2862,7 +2969,7 @@ static void d3d12_command_list_emit_distribute_workgroups(struct d3d12_command_l
             program->workgroup_distributor.vk_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
             sizeof(args), &args);
 
-    if (list->device->vk_info.EXT_debug_utils)
+    if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
         d3d12_command_list_debug_mark_label(list, "Distribute Work Groups", 1.0f, 0.8f, 0.8f, 1.0f);
 
     VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, 1, 1, 1));
@@ -2878,16 +2985,15 @@ static void d3d12_command_list_emit_distribute_workgroups(struct d3d12_command_l
 static void d3d12_command_list_emit_distribute_payload_offsets(struct d3d12_command_list *list,
         const struct d3d12_wg_state_object *state,
         const struct d3d12_wg_state_object_program *program,
-        uint32_t level, D3D12_GPU_VIRTUAL_ADDRESS payload_va)
+        uint32_t level, D3D12_GPU_VIRTUAL_ADDRESS payload_va,
+        const struct vkd3d_unique_resource *backing_resource)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_workgraph_complete_compaction_args complete_args;
     struct vkd3d_workgraph_payload_offsets_args args;
-    const struct vkd3d_unique_resource *resource;
     VkDeviceSize vk_offset;
 
-    resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, list->wg_state.BackingMemory.StartAddress);
-    if (!resource)
+    if (!backing_resource)
         return;
 
     VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2904,17 +3010,17 @@ static void d3d12_command_list_emit_distribute_payload_offsets(struct d3d12_comm
             VK_SHADER_STAGE_COMPUTE_BIT,
             sizeof(args), &args);
 
-    if (list->device->vk_info.EXT_debug_utils)
+    if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
     {
         char buf[256];
         snprintf(buf, sizeof(buf), "Payload Distribute - level %u", level);
         d3d12_command_list_debug_mark_label(list, buf, 1.0f, 0.8f, 0.8f, 1.0f);
     }
 
-    vk_offset = list->wg_state.BackingMemory.StartAddress - resource->va;
+    vk_offset = list->wg_state.BackingMemory.StartAddress - backing_resource->va;
     vk_offset += program->indirect_commands_scratch_base_offset;
 
-    VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, resource->vk_buffer, vk_offset));
+    VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, backing_resource->vk_buffer, vk_offset));
     VKD3D_BREADCRUMB_TAG("payload-offset");
     VKD3D_BREADCRUMB_COMMAND(WORKGRAPH_META);
 
@@ -2968,6 +3074,7 @@ static void d3d12_command_list_workgraph_execute_node_gpu(
         const struct d3d12_wg_state_object_program *program,
         D3D12_GPU_VIRTUAL_ADDRESS output_va, D3D12_GPU_VIRTUAL_ADDRESS input_va,
         unsigned int level, unsigned int node_index, const struct vkd3d_scratch_allocation *indirect_scratch,
+        const struct vkd3d_unique_resource *backing_resource,
         VkDeviceAddress vk_root_parameter_buffer_va)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -3018,10 +3125,12 @@ static void d3d12_command_list_workgraph_execute_node_gpu(
     }
     else
     {
-        const struct vkd3d_unique_resource *resource;
         VkDeviceAddress indirect_va =
                 list->wg_state.BackingMemory.StartAddress + program->indirect_commands_scratch_node_offset +
                 sizeof(struct d3d12_workgraph_indirect_command) * node_index;
+
+        if (!backing_resource)
+            return;
 
         push.node_payload_stride_or_offsets_bda = state->unrolled_offsets.va;
         push.node_payload_bda = input_va;
@@ -3029,13 +3138,9 @@ static void d3d12_command_list_workgraph_execute_node_gpu(
         primary_linear_offset_bda = indirect_va + offsetof(struct d3d12_workgraph_indirect_command, primary_linear_offset);
         secondary_linear_offset_bda = indirect_va + offsetof(struct d3d12_workgraph_indirect_command, secondary_linear_offset);
 
-        resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, list->wg_state.BackingMemory.StartAddress);
-        if (!resource)
-            return;
-
-        vk_indirect_buffer = resource->vk_buffer;
-        vk_primary_indirect_offset = indirect_va - resource->va;
-        vk_secondary_indirect_offset = indirect_va - resource->va;
+        vk_indirect_buffer = backing_resource->vk_buffer;
+        vk_primary_indirect_offset = indirect_va - backing_resource->va;
+        vk_secondary_indirect_offset = indirect_va - backing_resource->va;
         vk_primary_indirect_offset += offsetof(struct d3d12_workgraph_indirect_command, primary_execute);
         vk_secondary_indirect_offset += offsetof(struct d3d12_workgraph_indirect_command, secondary_execute);
 
@@ -3070,7 +3175,7 @@ static void d3d12_command_list_workgraph_execute_node_gpu(
     push_info.offset = 0;
     VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &push_info));
 
-    if (list->device->vk_info.EXT_debug_utils)
+    if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
     {
         char buf[256];
         snprintf(buf, sizeof(buf), "Node Dispatch - level %u - node %s[%u]", level, node_input->node_id, node_input->node_array_index);
@@ -3096,19 +3201,20 @@ static void d3d12_command_list_workgraph_execute_level(struct d3d12_command_list
         const struct d3d12_wg_state_object *state,
         const struct d3d12_wg_state_object_program *program,
         uint32_t level, VkDeviceAddress output_payload, VkDeviceAddress input_payload,
+        const struct vkd3d_unique_resource *backing_resource,
         VkDeviceAddress vk_root_parameter_buffer_va)
 {
     uint32_t i;
 
     d3d12_command_list_emit_distribute_workgroups(list, state, program);
-    d3d12_command_list_emit_distribute_payload_offsets(list, state, program, level, input_payload);
+    d3d12_command_list_emit_distribute_payload_offsets(list, state, program, level, input_payload, backing_resource);
 
     /* Execute nodes */
     for (i = 0; i < program->levels[level].nodes_count; i++)
     {
         d3d12_command_list_workgraph_execute_node_gpu(list, state, program,
                 output_payload, input_payload, level, program->levels[level].nodes[i], NULL,
-                vk_root_parameter_buffer_va);
+                backing_resource, vk_root_parameter_buffer_va);
     }
 
     /* Execute shared nodes. Distribute workgroups already handled the mapping. */
@@ -3116,7 +3222,7 @@ static void d3d12_command_list_workgraph_execute_level(struct d3d12_command_list
     {
         d3d12_command_list_workgraph_execute_node_gpu(list, state, program,
                 output_payload, input_payload, level, program->levels[level].shared_nodes[i].node_pipeline_index, NULL,
-                vk_root_parameter_buffer_va);
+                backing_resource, vk_root_parameter_buffer_va);
     }
 }
 
@@ -3126,13 +3232,10 @@ static bool d3d12_command_list_workgraph_setup_indirect(
         struct vkd3d_scratch_allocation *indirect_scratch)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    struct vkd3d_scratch_allocation dividers_scratch;
     struct vkd3d_workgraph_setup_gpu_input_args args;
-    struct vkd3d_scratch_allocation entry_scratch;
     VkMemoryBarrier2 vk_barrier;
     VkDependencyInfo dep_info;
     unsigned int num_wgs;
-    unsigned int i, j;
 
     if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
             VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
@@ -3140,64 +3243,10 @@ static bool d3d12_command_list_workgraph_setup_indirect(
             64, ~0u, indirect_scratch))
         return false;
 
-    if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
-            VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD,
-            program->num_pipelines * sizeof(uint32_t),
-            64, ~0u, &dividers_scratch))
-        return false;
-
-    if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
-            VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD,
-            program->num_pipelines * sizeof(uint32_t),
-            64, ~0u, &entry_scratch))
-        return false;
-
-    for (i = 0; i < program->num_pipelines; i++)
-    {
-        const struct vkd3d_shader_node_input_data *input;
-        int coalesce_divider_or_amp;
-        uint32_t max_amplification;
-
-        input = wg_state->entry_points[i].node_input;
-        if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
-        {
-            max_amplification = input->broadcast_grid[0] * input->broadcast_grid[1] * input->broadcast_grid[2];
-            max_amplification = min(max_amplification, MAX_AMPLIFICATION_RATE);
-            coalesce_divider_or_amp = -(int)max_amplification;
-        }
-        else if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
-            coalesce_divider_or_amp = (int)input->coalesce_factor;
-        else
-            coalesce_divider_or_amp = THREAD_COALESCE_COUNT;
-
-        ((uint32_t *)entry_scratch.host_ptr)[i] = UINT32_MAX;
-        ((int32_t *)dividers_scratch.host_ptr)[i] = coalesce_divider_or_amp;
-    }
-
-    for (i = 0; i < program->levels[0].nodes_count; i++)
-    {
-        unsigned int node_index = program->levels[0].nodes[i];
-        ((uint32_t *)entry_scratch.host_ptr)[node_index] = i;
-    }
-
-    for (i = 0; i < program->levels[0].shared_nodes_count; i++)
-    {
-        unsigned int node_pipeline_index = program->levels[0].shared_nodes[i].node_pipeline_index;
-        unsigned int node_payload_index = program->levels[0].shared_nodes[i].node_payload_index;
-        for (j = 0; j < program->levels[0].nodes_count; j++)
-        {
-            if (node_payload_index == program->levels[0].nodes[j])
-            {
-                ((uint32_t *)entry_scratch.host_ptr)[node_pipeline_index] = j;
-                break;
-            }
-        }
-    }
-
     args.gpu_input_va = va;
     args.indirect_commands_va = indirect_scratch->va;
-    args.coalesce_divider_va = dividers_scratch.va;
-    args.entry_point_mapping_va = entry_scratch.va;
+    args.coalesce_divider_va = program->gpu_input_dividers_va;
+    args.entry_point_mapping_va = program->gpu_input_entry_point_mapping_va;
     args.num_entry_points = program->num_pipelines;
 
     d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
@@ -3210,7 +3259,7 @@ static bool d3d12_command_list_workgraph_setup_indirect(
     num_wgs = align(args.num_entry_points, vkd3d_meta_get_workgraph_setup_gpu_input_workgroup_size()) /
             vkd3d_meta_get_workgraph_setup_gpu_input_workgroup_size();
 
-    if (list->device->vk_info.EXT_debug_utils)
+    if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && list->device->vk_info.EXT_debug_utils)
         d3d12_command_list_debug_mark_label(list, "Setup Indirect Nodes", 1.0f, 0.8f, 0.8f, 1.0f);
 
     VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, num_wgs, 1, 1));
@@ -3253,7 +3302,7 @@ static void d3d12_command_list_workgraph_execute_entry_gpu(
     {
         d3d12_command_list_workgraph_execute_node_gpu(
                 list, state, program, state->payload[0].va, va, 0, program->levels[0].nodes[i],
-                &indirect_scratch, vk_root_param_buffer_va);
+                &indirect_scratch, NULL, vk_root_param_buffer_va);
     }
 
     /* Execute shared nodes. Indirect setup already covered for us. */
@@ -3261,7 +3310,7 @@ static void d3d12_command_list_workgraph_execute_entry_gpu(
     {
         d3d12_command_list_workgraph_execute_node_gpu(
                 list, state, program, state->payload[0].va, va, 0, program->levels[0].shared_nodes[i].node_pipeline_index,
-                &indirect_scratch, vk_root_param_buffer_va);
+                &indirect_scratch, NULL, vk_root_param_buffer_va);
     }
 }
 
@@ -3353,6 +3402,7 @@ static void d3d12_command_list_workgraph_execute_entry_level(
 
 void d3d12_command_list_workgraph_dispatch(struct d3d12_command_list *list, const D3D12_DISPATCH_GRAPH_DESC *desc)
 {
+    const struct vkd3d_unique_resource *backing_resource = NULL;
     const struct d3d12_wg_state_object_program *program;
     struct vkd3d_scratch_allocation root_param_scratch;
     struct d3d12_wg_state_object *wg_state;
@@ -3392,12 +3442,20 @@ void d3d12_command_list_workgraph_dispatch(struct d3d12_command_list *list, cons
     d3d12_command_list_workgraph_execute_entry_level(list, wg_state, program, desc,
             root_param_scratch.va);
 
+    if (program->num_levels > 1)
+    {
+        backing_resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map,
+                list->wg_state.BackingMemory.StartAddress);
+    }
+
     for (i = 1; i < program->num_levels; i++)
     {
         d3d12_command_list_workgraph_execute_level(list, wg_state, program, i,
                 wg_state->payload[i & 1].va, wg_state->payload[(i & 1) ^ 1].va,
-                root_param_scratch.va);
+                backing_resource, root_param_scratch.va);
     }
+
+    d3d12_command_list_invalidate_root_parameters(list, &list->compute_bindings, true, &list->graphics_bindings);
 
     d3d12_command_list_debug_mark_end_region(list);
 }

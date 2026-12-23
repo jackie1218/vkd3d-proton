@@ -74,7 +74,7 @@ static void vkd3d_init_profiling_path(const char *path)
 
     file_view = CreateFileMappingA(profiling_fd, NULL, PAGE_READWRITE, 0,
             VKD3D_MAX_PROFILING_REGIONS * sizeof(*mapped_blocks), NULL);
-    if (file_view == INVALID_HANDLE_VALUE)
+    if (!file_view)
     {
         ERR("Failed to create profiling file view.\n");
         CloseHandle(profiling_fd);
@@ -107,8 +107,9 @@ static void vkd3d_init_profiling_path(const char *path)
         }
         mapped_blocks = mmap(NULL, VKD3D_MAX_PROFILING_REGIONS * sizeof(*mapped_blocks),
                 PROT_READ | PROT_WRITE, MAP_SHARED, profiling_fd, 0);
-        if (!mapped_blocks)
+        if (mapped_blocks == MAP_FAILED)
         {
+            mapped_blocks = NULL;
             ERR("Failed to map block.\n");
             close(profiling_fd);
             return;

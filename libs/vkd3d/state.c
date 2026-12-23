@@ -1260,6 +1260,7 @@ static HRESULT d3d12_root_signature_init_root_descriptors(struct d3d12_root_sign
                     hoist_desc->parameter_index = hoisted_parameter_index;
                     hoist_desc->table_offset = range_descriptor_offset;
                     root_signature->hoist_info.num_desc++;
+                    root_signature->hoist_info.table_mask |= 1ull << i;
 
                     binding = &root_signature->bindings[context->binding_index];
                     binding->type = vkd3d_descriptor_type_from_d3d12_range_type(range->RangeType);

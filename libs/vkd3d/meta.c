@@ -663,7 +663,7 @@ static void vkd3d_copy_image_ops_cleanup(struct vkd3d_copy_image_ops *meta_copy_
     VK_CALL(vkDestroyShaderModule(device->vk_device, meta_copy_image_ops->vk_fs_uint_module, NULL));
     VK_CALL(vkDestroyShaderModule(device->vk_device, meta_copy_image_ops->vk_fs_stencil_module, NULL));
 
-    pthread_mutex_destroy(&meta_copy_image_ops->mutex);
+    rwlock_destroy(&meta_copy_image_ops->mutex);
 
     vkd3d_free(meta_copy_image_ops->pipelines);
 }
@@ -678,9 +678,9 @@ static HRESULT vkd3d_copy_image_ops_init(struct vkd3d_copy_image_ops *meta_copy_
 
     memset(meta_copy_image_ops, 0, sizeof(*meta_copy_image_ops));
 
-    if ((rc = pthread_mutex_init(&meta_copy_image_ops->mutex, NULL)))
+    if ((rc = rwlock_init(&meta_copy_image_ops->mutex)))
     {
-        ERR("Failed to initialize mutex, error %d.\n", rc);
+        ERR("Failed to initialize rwlock, error %d.\n", rc);
         return hresult_from_errno(rc);
     }
 
@@ -1009,16 +1009,16 @@ HRESULT vkd3d_meta_get_copy_image_pipeline(struct vkd3d_meta_ops *meta_ops,
     size_t i;
     int rc;
 
-    if ((rc = pthread_mutex_lock(&meta_copy_image_ops->mutex)))
-    {
-        ERR("Failed to lock mutex, error %d.\n", rc);
-        return hresult_from_errno(rc);
-    }
-
     info->vk_set_layout = meta_copy_image_ops->vk_set_layout;
     info->vk_pipeline_layout = meta_copy_image_ops->vk_pipeline_layout;
     info->needs_stencil_mask = key->dst_aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT &&
             !meta_ops->device->vk_info.EXT_shader_stencil_export;
+
+    if ((rc = rwlock_lock_read(&meta_copy_image_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
 
     for (i = 0; i < meta_copy_image_ops->pipeline_count; i++)
     {
@@ -1027,7 +1027,27 @@ HRESULT vkd3d_meta_get_copy_image_pipeline(struct vkd3d_meta_ops *meta_ops,
         if (!memcmp(key, &pipeline->key, sizeof(*key)))
         {
             info->vk_pipeline = pipeline->vk_pipeline;
-            pthread_mutex_unlock(&meta_copy_image_ops->mutex);
+            rwlock_unlock_read(&meta_copy_image_ops->mutex);
+            return S_OK;
+        }
+    }
+
+    rwlock_unlock_read(&meta_copy_image_ops->mutex);
+
+    if ((rc = rwlock_lock_write(&meta_copy_image_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
+    for (i = 0; i < meta_copy_image_ops->pipeline_count; i++)
+    {
+        pipeline = &meta_copy_image_ops->pipelines[i];
+
+        if (!memcmp(key, &pipeline->key, sizeof(*key)))
+        {
+            info->vk_pipeline = pipeline->vk_pipeline;
+            rwlock_unlock_write(&meta_copy_image_ops->mutex);
             return S_OK;
         }
     }
@@ -1036,20 +1056,22 @@ HRESULT vkd3d_meta_get_copy_image_pipeline(struct vkd3d_meta_ops *meta_ops,
             meta_copy_image_ops->pipeline_count + 1, sizeof(*meta_copy_image_ops->pipelines)))
     {
         ERR("Failed to reserve space for pipeline.\n");
+        rwlock_unlock_write(&meta_copy_image_ops->mutex);
         return E_OUTOFMEMORY;
     }
 
-    pipeline = &meta_copy_image_ops->pipelines[meta_copy_image_ops->pipeline_count++];
+    pipeline = &meta_copy_image_ops->pipelines[meta_copy_image_ops->pipeline_count];
 
     if (FAILED(hr = vkd3d_meta_create_copy_image_pipeline(meta_ops, key, pipeline, heap)))
     {
-        pthread_mutex_unlock(&meta_copy_image_ops->mutex);
+        rwlock_unlock_write(&meta_copy_image_ops->mutex);
         return hr;
     }
 
+    meta_copy_image_ops->pipeline_count++;
     info->vk_pipeline = pipeline->vk_pipeline;
 
-    pthread_mutex_unlock(&meta_copy_image_ops->mutex);
+    rwlock_unlock_write(&meta_copy_image_ops->mutex);
     return S_OK;
 }
 
@@ -1120,7 +1142,7 @@ static void vkd3d_resolve_image_ops_cleanup(struct vkd3d_resolve_image_ops *meta
     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_resolve_image_ops->vk_graphics_pipeline_layout, NULL));
     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_resolve_image_ops->vk_compute_pipeline_layout, NULL));
 
-    pthread_mutex_destroy(&meta_resolve_image_ops->mutex);
+    rwlock_destroy(&meta_resolve_image_ops->mutex);
 
     vkd3d_free(meta_resolve_image_ops->pipelines);
 }
@@ -1136,9 +1158,9 @@ static HRESULT vkd3d_resolve_image_ops_init(struct vkd3d_resolve_image_ops *meta
 
     memset(meta_resolve_image_ops, 0, sizeof(*meta_resolve_image_ops));
 
-    if ((rc = pthread_mutex_init(&meta_resolve_image_ops->mutex, NULL)))
+    if ((rc = rwlock_init(&meta_resolve_image_ops->mutex)))
     {
-        ERR("Failed to initialize mutex, error %d.\n", rc);
+        ERR("Failed to initialize rwlock, error %d.\n", rc);
         return hresult_from_errno(rc);
     }
 
@@ -1434,12 +1456,6 @@ HRESULT vkd3d_meta_get_resolve_image_pipeline(struct vkd3d_meta_ops *meta_ops,
     size_t i;
     int rc;
 
-    if ((rc = pthread_mutex_lock(&meta_resolve_image_ops->mutex)))
-    {
-        ERR("Failed to lock mutex, error %d.\n", rc);
-        return hresult_from_errno(rc);
-    }
-
     if (key->path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE)
     {
         info->vk_set_layout = meta_resolve_image_ops->vk_graphics_set_layout;
@@ -1454,6 +1470,12 @@ HRESULT vkd3d_meta_get_resolve_image_pipeline(struct vkd3d_meta_ops *meta_ops,
         info->needs_stencil_mask = false;
     }
 
+    if ((rc = rwlock_lock_read(&meta_resolve_image_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
     for (i = 0; i < meta_resolve_image_ops->pipeline_count; i++)
     {
         pipeline = &meta_resolve_image_ops->pipelines[i];
@@ -1461,7 +1483,27 @@ HRESULT vkd3d_meta_get_resolve_image_pipeline(struct vkd3d_meta_ops *meta_ops,
         if (!memcmp(key, &pipeline->key, sizeof(*key)))
         {
             info->vk_pipeline = pipeline->vk_pipeline;
-            pthread_mutex_unlock(&meta_resolve_image_ops->mutex);
+            rwlock_unlock_read(&meta_resolve_image_ops->mutex);
+            return S_OK;
+        }
+    }
+
+    rwlock_unlock_read(&meta_resolve_image_ops->mutex);
+
+    if ((rc = rwlock_lock_write(&meta_resolve_image_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
+    for (i = 0; i < meta_resolve_image_ops->pipeline_count; i++)
+    {
+        pipeline = &meta_resolve_image_ops->pipelines[i];
+
+        if (!memcmp(key, &pipeline->key, sizeof(*key)))
+        {
+            info->vk_pipeline = pipeline->vk_pipeline;
+            rwlock_unlock_write(&meta_resolve_image_ops->mutex);
             return S_OK;
         }
     }
@@ -1470,6 +1512,7 @@ HRESULT vkd3d_meta_get_resolve_image_pipeline(struct vkd3d_meta_ops *meta_ops,
             meta_resolve_image_ops->pipeline_count + 1, sizeof(*meta_resolve_image_ops->pipelines)))
     {
         ERR("Failed to reserve space for pipeline.\n");
+        rwlock_unlock_write(&meta_resolve_image_ops->mutex);
         return E_OUTOFMEMORY;
     }
 
@@ -1482,14 +1525,14 @@ HRESULT vkd3d_meta_get_resolve_image_pipeline(struct vkd3d_meta_ops *meta_ops,
 
     if (FAILED(hr))
     {
-        pthread_mutex_unlock(&meta_resolve_image_ops->mutex);
+        rwlock_unlock_write(&meta_resolve_image_ops->mutex);
         return hr;
     }
 
     info->vk_pipeline = pipeline->vk_pipeline;
 
     meta_resolve_image_ops->pipeline_count += 1;
-    pthread_mutex_unlock(&meta_resolve_image_ops->mutex);
+    rwlock_unlock_write(&meta_resolve_image_ops->mutex);
     return S_OK;
 }
 
@@ -1548,7 +1591,7 @@ static void vkd3d_swapchain_ops_cleanup(struct vkd3d_swapchain_ops *meta_swapcha
     VK_CALL(vkDestroyShaderModule(device->vk_device, meta_swapchain_ops->vk_vs_module, NULL));
     VK_CALL(vkDestroyShaderModule(device->vk_device, meta_swapchain_ops->vk_fs_module, NULL));
 
-    pthread_mutex_destroy(&meta_swapchain_ops->mutex);
+    rwlock_destroy(&meta_swapchain_ops->mutex);
     vkd3d_free(meta_swapchain_ops->pipelines);
 }
 
@@ -1561,9 +1604,9 @@ static HRESULT vkd3d_swapchain_ops_init(struct vkd3d_swapchain_ops *meta_swapcha
 
     memset(meta_swapchain_ops, 0, sizeof(*meta_swapchain_ops));
 
-    if ((rc = pthread_mutex_init(&meta_swapchain_ops->mutex, NULL)))
+    if ((rc = rwlock_init(&meta_swapchain_ops->mutex)))
     {
-        ERR("Failed to initialize mutex, error %d.\n", rc);
+        ERR("Failed to initialize rwlock, error %d.\n", rc);
         return hresult_from_errno(rc);
     }
 
@@ -1624,14 +1667,14 @@ HRESULT vkd3d_meta_get_swapchain_pipeline(struct vkd3d_meta_ops *meta_ops,
     size_t i;
     int rc;
 
-    if ((rc = pthread_mutex_lock(&meta_swapchain_ops->mutex)))
-    {
-        ERR("Failed to lock mutex, error %d.\n", rc);
-        return hresult_from_errno(rc);
-    }
-
     info->vk_set_layout = meta_swapchain_ops->vk_set_layouts[key->filter];
     info->vk_pipeline_layout = meta_swapchain_ops->vk_pipeline_layouts[key->filter];
+
+    if ((rc = rwlock_lock_read(&meta_swapchain_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
 
     for (i = 0; i < meta_swapchain_ops->pipeline_count; i++)
     {
@@ -1640,7 +1683,27 @@ HRESULT vkd3d_meta_get_swapchain_pipeline(struct vkd3d_meta_ops *meta_ops,
         if (!memcmp(key, &pipeline->key, sizeof(*key)))
         {
             info->vk_pipeline = pipeline->vk_pipeline;
-            pthread_mutex_unlock(&meta_swapchain_ops->mutex);
+            rwlock_unlock_read(&meta_swapchain_ops->mutex);
+            return S_OK;
+        }
+    }
+
+    rwlock_unlock_read(&meta_swapchain_ops->mutex);
+
+    if ((rc = rwlock_lock_write(&meta_swapchain_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
+    for (i = 0; i < meta_swapchain_ops->pipeline_count; i++)
+    {
+        pipeline = &meta_swapchain_ops->pipelines[i];
+
+        if (!memcmp(key, &pipeline->key, sizeof(*key)))
+        {
+            info->vk_pipeline = pipeline->vk_pipeline;
+            rwlock_unlock_write(&meta_swapchain_ops->mutex);
             return S_OK;
         }
     }
@@ -1649,20 +1712,22 @@ HRESULT vkd3d_meta_get_swapchain_pipeline(struct vkd3d_meta_ops *meta_ops,
             meta_swapchain_ops->pipeline_count + 1, sizeof(*meta_swapchain_ops->pipelines)))
     {
         ERR("Failed to reserve space for pipeline.\n");
+        rwlock_unlock_write(&meta_swapchain_ops->mutex);
         return E_OUTOFMEMORY;
     }
 
-    pipeline = &meta_swapchain_ops->pipelines[meta_swapchain_ops->pipeline_count++];
+    pipeline = &meta_swapchain_ops->pipelines[meta_swapchain_ops->pipeline_count];
 
     if (FAILED(hr = vkd3d_meta_create_swapchain_pipeline(meta_ops, key, pipeline)))
     {
-        pthread_mutex_unlock(&meta_swapchain_ops->mutex);
+        rwlock_unlock_write(&meta_swapchain_ops->mutex);
         return hr;
     }
 
+    meta_swapchain_ops->pipeline_count++;
     info->vk_pipeline = pipeline->vk_pipeline;
 
-    pthread_mutex_unlock(&meta_swapchain_ops->mutex);
+    rwlock_unlock_write(&meta_swapchain_ops->mutex);
     return S_OK;
 }
 
@@ -1901,7 +1966,7 @@ static HRESULT vkd3d_execute_indirect_ops_init(struct vkd3d_execute_indirect_ops
     VkResult vr;
     int rc;
 
-    if ((rc = pthread_mutex_init(&meta_indirect_ops->mutex, NULL)))
+    if ((rc = rwlock_init(&meta_indirect_ops->mutex)))
         return hresult_from_errno(rc);
 
     push_constant_range.offset = 0;
@@ -1911,7 +1976,7 @@ static HRESULT vkd3d_execute_indirect_ops_init(struct vkd3d_execute_indirect_ops
     if ((vr = vkd3d_meta_create_pipeline_layout(device, 0, NULL,
             &push_constant_range, &meta_indirect_ops->vk_pipeline_layout)) < 0)
     {
-        pthread_mutex_destroy(&meta_indirect_ops->mutex);
+        rwlock_destroy(&meta_indirect_ops->mutex);
         return hresult_from_vk_result(vr);
     }
 
@@ -1942,9 +2007,28 @@ HRESULT vkd3d_meta_get_execute_indirect_pipeline(struct vkd3d_meta_ops *meta_ops
     size_t i;
     int rc;
 
-    if ((rc = pthread_mutex_lock(&meta_indirect_ops->mutex)))
+    if ((rc = rwlock_lock_read(&meta_indirect_ops->mutex)))
     {
-        ERR("Failed to lock mutex, error %d.\n", rc);
+        ERR("Failed to lock rwlock, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
+    for (i = 0; i < meta_indirect_ops->pipelines_count; i++)
+    {
+        if (meta_indirect_ops->pipelines[i].workgroup_size_x == patch_command_count)
+        {
+            info->vk_pipeline_layout = meta_indirect_ops->vk_pipeline_layout;
+            info->vk_pipeline = meta_indirect_ops->pipelines[i].vk_pipeline;
+            rwlock_unlock_read(&meta_indirect_ops->mutex);
+            return S_OK;
+        }
+    }
+
+    rwlock_unlock_read(&meta_indirect_ops->mutex);
+
+    if ((rc = rwlock_lock_write(&meta_indirect_ops->mutex)))
+    {
+        ERR("Failed to lock rwlock, error %d.\n", rc);
         return hresult_from_errno(rc);
     }
 
@@ -1994,8 +2078,13 @@ HRESULT vkd3d_meta_get_execute_indirect_pipeline(struct vkd3d_meta_ops *meta_ops
         spec.dataSize = sizeof(patch_command_count);
     }
 
-    vkd3d_array_reserve((void**)&meta_indirect_ops->pipelines, &meta_indirect_ops->pipelines_size,
-            meta_indirect_ops->pipelines_count + 1, sizeof(*meta_indirect_ops->pipelines));
+    if (!vkd3d_array_reserve((void**)&meta_indirect_ops->pipelines, &meta_indirect_ops->pipelines_size,
+            meta_indirect_ops->pipelines_count + 1, sizeof(*meta_indirect_ops->pipelines)))
+    {
+        ERR("Failed to reserve space for pipeline.\n");
+        hr = E_OUTOFMEMORY;
+        goto out;
+    }
 
     meta_indirect_ops->pipelines[meta_indirect_ops->pipelines_count].workgroup_size_x = patch_command_count;
 
@@ -2016,7 +2105,7 @@ HRESULT vkd3d_meta_get_execute_indirect_pipeline(struct vkd3d_meta_ops *meta_ops
     meta_indirect_ops->pipelines_count++;
 
 out:
-    pthread_mutex_unlock(&meta_indirect_ops->mutex);
+    rwlock_unlock_write(&meta_indirect_ops->mutex);
     return hr;
 }
 
@@ -2029,7 +2118,7 @@ static void vkd3d_execute_indirect_ops_cleanup(struct vkd3d_execute_indirect_ops
     for (i = 0; i < meta_indirect_ops->pipelines_count; i++)
         VK_CALL(vkDestroyPipeline(device->vk_device, meta_indirect_ops->pipelines[i].vk_pipeline, NULL));
     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_indirect_ops->vk_pipeline_layout, NULL));
-    pthread_mutex_destroy(&meta_indirect_ops->mutex);
+    rwlock_destroy(&meta_indirect_ops->mutex);
     vkd3d_free(meta_indirect_ops->pipelines);
 }
 

@@ -129,6 +129,7 @@ static void d3d12_state_object_cleanup(struct d3d12_rt_state_object *object)
     struct d3d12_rt_state_object_variant *variant;
     size_t i;
 
+    hash_map_free(&object->export_map);
     for (i = 0; i < object->exports_count; i++)
     {
         vkd3d_free(object->exports[i].mangled_export);
@@ -257,11 +258,48 @@ static HRESULT STDMETHODCALLTYPE d3d12_state_object_GetDevice(ID3D12StateObject 
     return d3d12_device_query_interface(state_object->device, iid, device);
 }
 
+struct d3d12_rt_export_map_key
+{
+    const WCHAR *name;
+    size_t len;
+};
+
+struct d3d12_rt_export_map_entry
+{
+    struct hash_map_entry entry;
+    const WCHAR *name;
+    size_t len;
+    uint32_t export_index;
+};
+
+static uint32_t d3d12_rt_export_map_hash(const void *key)
+{
+    const struct d3d12_rt_export_map_key *k = key;
+    uint64_t h = hash_fnv1_init();
+    size_t i;
+
+    for (i = 0; i < k->len; i++)
+        h = hash_fnv1_iterate_u64(h, k->name[i]);
+    return hash_uint64(h);
+}
+
+static bool d3d12_rt_export_map_compare(const void *key, const struct hash_map_entry *entry)
+{
+    const struct d3d12_rt_export_map_key *k = key;
+    const struct d3d12_rt_export_map_entry *e = (const struct d3d12_rt_export_map_entry *)entry;
+    return k->len == e->len && !memcmp(k->name, e->name, k->len * sizeof(WCHAR));
+}
+
 static uint32_t d3d12_state_object_get_export_index(struct d3d12_rt_state_object *object,
         const WCHAR *export_name, const WCHAR **out_subtype)
 {
+    const struct d3d12_rt_export_map_entry *e;
+    struct d3d12_rt_export_map_key key;
     const WCHAR *subtype = NULL;
-    size_t i, n;
+    size_t n;
+
+    if (!export_name)
+        return UINT32_MAX;
 
     /* Need to check for hitgroup::{closesthit,anyhit,intersection}. */
     n = 0;
@@ -271,14 +309,13 @@ static uint32_t d3d12_state_object_get_export_index(struct d3d12_rt_state_object
     if (export_name[n] == ':')
         subtype = export_name + n;
 
-    for (i = 0; i < object->exports_count; i++)
+    key.name = export_name;
+    key.len = n;
+
+    if ((e = (const struct d3d12_rt_export_map_entry *)hash_map_find(&object->export_map, &key)))
     {
-        if (vkd3d_export_strequal_substr(export_name, n, object->exports[i].mangled_export) ||
-                vkd3d_export_strequal_substr(export_name, n, object->exports[i].plain_export))
-        {
-            *out_subtype = subtype;
-            return i;
-        }
+        *out_subtype = subtype;
+        return e->export_index;
     }
 
     return UINT32_MAX;
@@ -458,6 +495,7 @@ struct d3d12_rt_state_object_pipeline_data
     struct d3d12_state_object_association *associations;
     size_t associations_size;
     size_t associations_count;
+    struct d3d12_state_object_association_index association_index;
 
     VkPipelineShaderStageCreateInfo *stages;
     size_t stages_size;
@@ -544,6 +582,8 @@ static void d3d12_state_object_pipeline_data_cleanup_compile_temporaries(struct 
 
     vkd3d_free(data->spec_info_buffer);
     data->spec_info_buffer = NULL;
+
+    d3d12_state_object_association_index_cleanup(&data->association_index);
 }
 
 static void d3d12_state_object_pipeline_data_cleanup(struct d3d12_rt_state_object_pipeline_data *data,
@@ -724,12 +764,12 @@ static HRESULT d3d12_state_object_add_collection_deferred(
         else
         {
             for (j = 0; j < num_exports; j++)
-                if (vkd3d_export_equal(exports[i].ExportToRename ? exports[i].ExportToRename : exports[i].Name, entry))
+                if (vkd3d_export_equal(exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name, entry))
                     break;
 
             if (j < num_exports)
             {
-                export_desc = &exports[i];
+                export_desc = &exports[j];
                 accept_entry_point = true;
             }
         }
@@ -791,11 +831,11 @@ static HRESULT d3d12_state_object_add_collection_deferred(
         {
             for (j = 0; j < num_exports; j++)
             {
-                if (exports[i].ExportToRename)
+                if (exports[j].ExportToRename)
                     FIXME("Cannot rename deferred COLLECTION hit group export name.\n");
 
                 if (vkd3d_export_strequal(
-                        exports[i].ExportToRename ? exports[i].ExportToRename : exports[i].Name,
+                        exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name,
                         deferred->hit_groups[i]->HitGroupExport))
                 {
                     break;
@@ -812,7 +852,7 @@ static HRESULT d3d12_state_object_add_collection_deferred(
                     data->hit_groups_count + 1, sizeof(*data->hit_groups)))
                 return E_OUTOFMEMORY;
 
-            /* If exports[i].ExportToRename is used, we need a way to partially dup hit group desc.
+            /* If exports[j].ExportToRename is used, we need a way to partially dup hit group desc.
              * This is esoteric enough that we'll defer until needed. */
             data->hit_groups[data->hit_groups_count++] = deferred->hit_groups[i];
         }
@@ -831,11 +871,11 @@ static HRESULT d3d12_state_object_add_collection_deferred(
         {
             for (j = 0; j < num_exports; j++)
             {
-                if (exports[i].ExportToRename)
+                if (exports[j].ExportToRename)
                     FIXME("Cannot rename deferred COLLECTION subobject export name.\n");
 
                 if (vkd3d_export_strequal(
-                        exports[i].ExportToRename ? exports[i].ExportToRename : exports[i].Name,
+                        exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name,
                         deferred->subobjects[i].name))
                 {
                     break;
@@ -845,7 +885,7 @@ static HRESULT d3d12_state_object_add_collection_deferred(
             if (j < num_exports)
             {
                 accept_subobject = true;
-                export_desc = &exports[i];
+                export_desc = &exports[j];
             }
         }
 
@@ -1613,10 +1653,7 @@ static struct d3d12_root_signature *d3d12_state_object_pipeline_data_get_root_si
         const struct vkd3d_shader_library_entry_point *entry)
 {
     const struct d3d12_state_object_association *association;
-    association = d3d12_state_object_find_association(kind,
-            data->associations, data->associations_count,
-            data->hit_groups, data->hit_groups_count,
-            entry, NULL);
+    association = d3d12_state_object_association_index_find(&data->association_index, kind, entry, NULL);
     return association ? association->root_signature : NULL;
 }
 
@@ -1830,9 +1867,7 @@ static bool d3d12_state_object_pipeline_data_find_global_state_object(
 
     for (i = 0; i < data->entry_points_count; i++)
     {
-        candidate = d3d12_state_object_find_association(kind,
-                data->associations, data->associations_count,
-                data->hit_groups, data->hit_groups_count,
+        candidate = d3d12_state_object_association_index_find(&data->association_index, kind,
                 &data->entry_points[i], NULL);
 
         if (!association)
@@ -2730,6 +2765,14 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
     if (FAILED(hr = d3d12_state_object_parse_subobjects(object, desc, parent, &data)))
         goto fail;
 
+    if (!d3d12_state_object_association_index_init(&data.association_index,
+            data.associations, data.associations_count,
+            data.hit_groups, data.hit_groups_count))
+    {
+        hr = E_OUTOFMEMORY;
+        goto fail;
+    }
+
     if (FAILED(hr = d3d12_state_object_pipeline_data_find_global_state_objects(&data,
             &object->shader_config, &object->pipeline_config)))
         goto fail;
@@ -2792,6 +2835,44 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
     data.exports = NULL;
     data.exports_size = 0;
     data.exports_count = 0;
+
+    hash_map_init(&object->export_map, d3d12_rt_export_map_hash,
+            d3d12_rt_export_map_compare, sizeof(struct d3d12_rt_export_map_entry));
+    for (i = 0; i < object->exports_count; i++)
+    {
+        struct d3d12_rt_export_map_entry entry;
+        struct d3d12_rt_export_map_key key;
+
+        if (object->exports[i].mangled_export)
+        {
+            memset(&entry, 0, sizeof(entry));
+            key.name = object->exports[i].mangled_export;
+            key.len = vkd3d_wcslen(key.name);
+            entry.name = key.name;
+            entry.len = key.len;
+            entry.export_index = i;
+            if (!hash_map_insert(&object->export_map, &key, &entry.entry))
+            {
+                hr = E_OUTOFMEMORY;
+                goto fail;
+            }
+        }
+
+        if (object->exports[i].plain_export)
+        {
+            memset(&entry, 0, sizeof(entry));
+            key.name = object->exports[i].plain_export;
+            key.len = vkd3d_wcslen(key.name);
+            entry.name = key.name;
+            entry.len = key.len;
+            entry.export_index = i;
+            if (!hash_map_insert(&object->export_map, &key, &entry.entry))
+            {
+                hr = E_OUTOFMEMORY;
+                goto fail;
+            }
+        }
+    }
 
     /* If parent object can depend on individual shaders, keep the entry point list around. */
     if (object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS)

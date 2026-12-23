@@ -84,20 +84,56 @@ err:
     return false;
 }
 
+static pthread_once_t vkd3d_shader_dump_path_once = PTHREAD_ONCE_INIT;
+static uint32_t vkd3d_shader_dump_path_initialized;
+static bool vkd3d_shader_dump_path_enabled;
+static char vkd3d_shader_dump_path[VKD3D_PATH_MAX];
+
+static pthread_once_t vkd3d_shader_override_path_once = PTHREAD_ONCE_INIT;
+static uint32_t vkd3d_shader_override_path_initialized;
+static bool vkd3d_shader_override_path_enabled;
+static char vkd3d_shader_override_path[VKD3D_PATH_MAX];
+
+static void vkd3d_shader_init_dump_path_once(void)
+{
+    vkd3d_shader_dump_path_enabled = vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH",
+            vkd3d_shader_dump_path, sizeof(vkd3d_shader_dump_path));
+    vkd3d_atomic_uint32_store_explicit(&vkd3d_shader_dump_path_initialized, 1, vkd3d_memory_order_release);
+}
+
+static void vkd3d_shader_init_override_path_once(void)
+{
+    vkd3d_shader_override_path_enabled = vkd3d_get_env_var("VKD3D_SHADER_OVERRIDE",
+            vkd3d_shader_override_path, sizeof(vkd3d_shader_override_path));
+    vkd3d_atomic_uint32_store_explicit(&vkd3d_shader_override_path_initialized, 1, vkd3d_memory_order_release);
+}
+
+static const char *vkd3d_shader_get_dump_path(void)
+{
+    if (!vkd3d_atomic_uint32_load_explicit(&vkd3d_shader_dump_path_initialized, vkd3d_memory_order_acquire))
+        pthread_once(&vkd3d_shader_dump_path_once, vkd3d_shader_init_dump_path_once);
+    return vkd3d_shader_dump_path_enabled ? vkd3d_shader_dump_path : NULL;
+}
+
+static const char *vkd3d_shader_get_override_path(void)
+{
+    if (!vkd3d_atomic_uint32_load_explicit(&vkd3d_shader_override_path_initialized, vkd3d_memory_order_acquire))
+        pthread_once(&vkd3d_shader_override_path_once, vkd3d_shader_init_override_path_once);
+    return vkd3d_shader_override_path_enabled ? vkd3d_shader_override_path : NULL;
+}
+
+bool vkd3d_shader_dump_enabled(void)
+{
+    return vkd3d_shader_get_dump_path() != NULL;
+}
+
 bool vkd3d_shader_replace(vkd3d_shader_hash_t hash, const void **data, size_t *size)
 {
-    static bool enabled = true;
-    char path[VKD3D_PATH_MAX];
     char filename[1024];
+    const char *path;
 
-    if (!enabled)
+    if (!(path = vkd3d_shader_get_override_path()))
         return false;
-
-    if (!vkd3d_get_env_var("VKD3D_SHADER_OVERRIDE", path, sizeof(path)))
-    {
-        enabled = false;
-        return false;
-    }
 
     snprintf(filename, ARRAY_SIZE(filename), "%s/%016"PRIx64".spv", path, hash);
     return vkd3d_shader_replace_path(filename, hash, data, size);
@@ -105,18 +141,11 @@ bool vkd3d_shader_replace(vkd3d_shader_hash_t hash, const void **data, size_t *s
 
 bool vkd3d_shader_replace_export(vkd3d_shader_hash_t hash, const void **data, size_t *size, const char *export)
 {
-    static bool enabled = true;
-    char path[VKD3D_PATH_MAX];
     char filename[1024];
+    const char *path;
 
-    if (!enabled)
+    if (!(path = vkd3d_shader_get_override_path()))
         return false;
-
-    if (!vkd3d_get_env_var("VKD3D_SHADER_OVERRIDE", path, sizeof(path)))
-    {
-        enabled = false;
-        return false;
-    }
 
     snprintf(filename, ARRAY_SIZE(filename), "%s/%016"PRIx64".lib.%s.spv", path, hash, export);
     return vkd3d_shader_replace_path(filename, hash, data, size);
@@ -124,34 +153,20 @@ bool vkd3d_shader_replace_export(vkd3d_shader_hash_t hash, const void **data, si
 
 void vkd3d_shader_dump_shader(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader, const char *ext)
 {
-    static bool enabled = true;
-    char path[VKD3D_PATH_MAX];
+    const char *path;
 
-    if (!enabled)
+    if (!(path = vkd3d_shader_get_dump_path()))
         return;
-
-    if (!vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH", path, sizeof(path)))
-    {
-        enabled = false;
-        return;
-    }
 
     vkd3d_shader_dump_blob(path, hash, shader->code, shader->size, ext);
 }
 
 void vkd3d_shader_dump_spirv_shader(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader)
 {
-    static bool enabled = true;
-    char path[VKD3D_PATH_MAX];
+    const char *path;
 
-    if (!enabled)
+    if (!(path = vkd3d_shader_get_dump_path()))
         return;
-
-    if (!vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH", path, sizeof(path)))
-    {
-        enabled = false;
-        return;
-    }
 
     vkd3d_shader_dump_blob(path, hash, shader->code, shader->size, "spv");
 }
@@ -159,18 +174,11 @@ void vkd3d_shader_dump_spirv_shader(vkd3d_shader_hash_t hash, const struct vkd3d
 void vkd3d_shader_dump_spirv_shader_export(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader,
         const char *export)
 {
-    static bool enabled = true;
-    char path[VKD3D_PATH_MAX];
+    const char *path;
     char tag[1024];
 
-    if (!enabled)
+    if (!(path = vkd3d_shader_get_dump_path()))
         return;
-
-    if (!vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH", path, sizeof(path)))
-    {
-        enabled = false;
-        return;
-    }
 
     snprintf(tag, sizeof(tag), "lib.%s.spv", export);
     vkd3d_shader_dump_blob(path, hash, shader->code, shader->size, tag);

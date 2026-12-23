@@ -52,7 +52,7 @@ static const char *env_for_channel[] =
     /* VKD3D_DBG_CHANNEL_SHADER */ "VKD3D_SHADER_DEBUG",
 };
 
-static unsigned int vkd3d_dbg_level[VKD3D_DBG_CHANNEL_COUNT];
+uint32_t vkd3d_dbg_level[VKD3D_DBG_CHANNEL_COUNT];
 static spinlock_t vkd3d_dbg_initialized;
 static pthread_once_t vkd3d_dbg_once = PTHREAD_ONCE_INIT;
 static FILE *vkd3d_log_file;
@@ -80,6 +80,7 @@ static struct vkd3d_string_stream vkd3d_dbg_buffer;
 
 static void vkd3d_dbg_init_once(void)
 {
+    uint32_t levels[VKD3D_DBG_CHANNEL_COUNT] = { 0 };
     char vkd3d_debug[VKD3D_PATH_MAX];
     unsigned int channel, i;
 
@@ -90,11 +91,11 @@ static void vkd3d_dbg_init_once(void)
 
         for (i = 1; i < ARRAY_SIZE(debug_level_names); ++i)
             if (!strcmp(debug_level_names[i], vkd3d_debug))
-                vkd3d_dbg_level[channel] = i;
+                levels[channel] = i;
 
         /* Default debug level. */
-        if (vkd3d_dbg_level[channel] == VKD3D_DBG_LEVEL_UNKNOWN)
-            vkd3d_dbg_level[channel] = VKD3D_DBG_LEVEL_FIXME;
+        if (levels[channel] == VKD3D_DBG_LEVEL_UNKNOWN)
+            levels[channel] = VKD3D_DBG_LEVEL_FIXME;
     }
 
     if (vkd3d_get_env_var("VKD3D_LOG_BUFFERED", vkd3d_debug, sizeof(vkd3d_debug)))
@@ -126,6 +127,9 @@ static void vkd3d_dbg_init_once(void)
 #endif
     }
 
+    for (channel = 0; channel < VKD3D_DBG_CHANNEL_COUNT; channel++)
+        vkd3d_atomic_uint32_store_explicit(&vkd3d_dbg_level[channel], levels[channel], vkd3d_memory_order_release);
+
     vkd3d_atomic_uint32_store_explicit(&vkd3d_dbg_initialized, 1, vkd3d_memory_order_release);
 }
 
@@ -138,11 +142,14 @@ static inline void vkd3d_dbg_init(void)
 
 enum vkd3d_dbg_level vkd3d_dbg_get_level(enum vkd3d_dbg_channel channel)
 {
+    uint32_t level;
+
     vkd3d_dbg_init();
     if (channel >= VKD3D_DBG_CHANNEL_COUNT)
         return VKD3D_DBG_LEVEL_FIXME;
-    assert(vkd3d_dbg_level[channel] != VKD3D_DBG_LEVEL_UNKNOWN);
-    return vkd3d_dbg_level[channel];
+    level = vkd3d_atomic_uint32_load_explicit(&vkd3d_dbg_level[channel], vkd3d_memory_order_relaxed);
+    assert(level != VKD3D_DBG_LEVEL_UNKNOWN);
+    return (enum vkd3d_dbg_level)level;
 }
 
 static spinlock_t vkd3d_debug_buffer_spin;
@@ -162,7 +169,7 @@ void vkd3d_dbg_flush(void)
             {
                 /* Binary vs text matters on Win32.
                  * Don't bother trying to be clever here reopening stdio files as O_BINARY, etc. */
-                fputs(vkd3d_dbg_buffer.buffer, stderr);
+                fwrite(vkd3d_dbg_buffer.buffer, 1, vkd3d_dbg_buffer.offset, stderr);
             }
 
             vkd3d_dbg_buffer.offset = 0;
@@ -203,18 +210,21 @@ void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level
         spinlock_acquire(&vkd3d_debug_buffer_spin);
         if (vkd3d_dbg_buffer.offset + required_count > vkd3d_dbg_buffer.size)
         {
-            if (vkd3d_log_file)
+            if (vkd3d_dbg_buffer.offset)
             {
-                fwrite(vkd3d_dbg_buffer.buffer, 1, vkd3d_dbg_buffer.offset, vkd3d_log_file);
-            }
-            else
-            {
-                /* Binary vs text matters on Win32.
-                 * Don't bother trying to be clever here reopening stdio files as O_BINARY, etc. */
-                fputs(vkd3d_dbg_buffer.buffer, stderr);
-            }
+                if (vkd3d_log_file)
+                {
+                    fwrite(vkd3d_dbg_buffer.buffer, 1, vkd3d_dbg_buffer.offset, vkd3d_log_file);
+                }
+                else
+                {
+                    /* Binary vs text matters on Win32.
+                     * Don't bother trying to be clever here reopening stdio files as O_BINARY, etc. */
+                    fwrite(vkd3d_dbg_buffer.buffer, 1, vkd3d_dbg_buffer.offset, stderr);
+                }
 
-            vkd3d_dbg_buffer.offset = 0;
+                vkd3d_dbg_buffer.offset = 0;
+            }
         }
 
         /* Here we trade performance for robustness. Some data will be left behind on early termination or crash. */

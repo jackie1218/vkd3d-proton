@@ -51,6 +51,14 @@
 
 #define VK_CALL(f) (vk_procs->f)
 
+#if SIZE_MAX == UINT64_MAX
+# define vkd3d_atomic_size_load_explicit(target, order)         ((size_t)vkd3d_atomic_uint64_load_explicit((UINT64 *)(target), order))
+# define vkd3d_atomic_size_store_explicit(target, value, order) vkd3d_atomic_uint64_store_explicit((UINT64 *)(target), (uint64_t)(value), order)
+#else
+# define vkd3d_atomic_size_load_explicit(target, order)         ((size_t)vkd3d_atomic_uint32_load_explicit((uint32_t *)(target), order))
+# define vkd3d_atomic_size_store_explicit(target, value, order) vkd3d_atomic_uint32_store_explicit((uint32_t *)(target), (uint32_t)(value), order)
+#endif
+
 #define MAKE_MAGIC(a,b,c,d) (((uint32_t)a) | (((uint32_t)b) << 8) | (((uint32_t)c) << 16) | (((uint32_t)d) << 24))
 
 #define VKD3D_MAX_COMPATIBLE_FORMAT_COUNT 10u
@@ -919,6 +927,7 @@ struct vkd3d_memory_chunk
     struct vkd3d_memory_free_range *free_ranges;
     size_t free_ranges_size;
     size_t free_ranges_count;
+    VkDeviceSize max_free_length;
 };
 
 #define VKD3D_MEMORY_TRANSFER_COMMAND_BUFFER_COUNT (16u)
@@ -970,6 +979,7 @@ struct vkd3d_memory_transfer_queue
 
     VkDeviceSize num_bytes_pending;
     uint32_t command_buffer_index;
+    bool has_non_clear_transfers;
 
     struct vkd3d_memory_transfer_info *transfers;
     size_t transfer_size;
@@ -1370,6 +1380,8 @@ struct vkd3d_view
             unsigned int w_size;
         } texture;
     } info;
+    uint32_t cached_descriptor_size;
+    DECLSPEC_ALIGN(8) uint8_t cached_descriptor[];
 };
 
 void vkd3d_view_decref(struct vkd3d_view *view, struct d3d12_device *device);
@@ -1800,9 +1812,17 @@ static inline void d3d12_desc_copy_embedded_resource(vkd3d_cpu_descriptor_va_t d
      * Copying from GPU descriptor heap is not allowed. */
     if (VKD3D_EXPECT_TRUE(dst.metadata == NULL))
     {
-        /* If we don't have metadata it means we're writing to a descriptor buffer,
-         * prefer NT writes. */
-        vkd3d_memcpy_aligned_non_temporal(dst.payload, src.payload, size);
+        if (VKD3D_EXPECT_TRUE(!(dst_va & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
+        {
+            /* If we don't have metadata and cached bit is unset, we're writing to a
+             * write-combined descriptor buffer, so prefer NT writes. */
+            vkd3d_memcpy_aligned_non_temporal(dst.payload, src.payload, size);
+        }
+        else
+        {
+            /* Packed CPU -> CPU copy: avoid NT stores to preserve memory ordering. */
+            vkd3d_memcpy_aligned_cached(dst.payload, src.payload, size);
+        }
     }
     else
     {
@@ -1823,9 +1843,17 @@ static inline void d3d12_desc_copy_embedded_resource_single_32(vkd3d_cpu_descrip
      * Copying from GPU descriptor heap is not allowed. */
     if (VKD3D_EXPECT_TRUE(dst.metadata == NULL))
     {
-        /* If we don't have metadata it means we're writing to a descriptor buffer,
-         * prefer NT writes. */
-        vkd3d_memcpy_aligned_32_non_temporal(dst.payload, src.payload);
+        if (VKD3D_EXPECT_TRUE(!(dst_va & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
+        {
+            /* If we don't have metadata and cached bit is unset, we're writing to a
+             * write-combined descriptor buffer, so prefer NT writes. */
+            vkd3d_memcpy_aligned_32_non_temporal(dst.payload, src.payload);
+        }
+        else
+        {
+            /* Packed CPU -> CPU copy: avoid NT stores to preserve memory ordering. */
+            vkd3d_memcpy_aligned_32_cached(dst.payload, src.payload);
+        }
     }
     else
     {
@@ -2001,6 +2029,7 @@ struct vkd3d_descriptor_hoist_info
 {
     struct vkd3d_descriptor_hoist_desc desc[VKD3D_MAX_HOISTED_DESCRIPTORS];
     unsigned int num_desc;
+    uint64_t table_mask;
 };
 
 enum vkd3d_root_signature_heap_redzone_style
@@ -2612,6 +2641,7 @@ struct d3d12_pipeline_library
     struct hash_map pso_map;
     struct hash_map driver_cache_map;
     struct hash_map spirv_cache_map;
+    struct hash_map spirv_raw_hash_map;
 
     size_t total_name_table_size;
     size_t total_blob_size;
@@ -2873,6 +2903,7 @@ struct vkd3d_pipeline_bindings
     uint32_t dirty_flags; /* vkd3d_pipeline_dirty_flags */
 
     uint32_t descriptor_tables[D3D12_MAX_ROOT_COST];
+    uint64_t descriptor_table_valid_mask;
     uint64_t legacy_descriptor_set_dirty_mask;
 
     /* Needed when VK_KHR_push_descriptor is not available. */
@@ -2882,6 +2913,7 @@ struct vkd3d_pipeline_bindings
 
     uint32_t root_constants[D3D12_MAX_ROOT_COST];
     uint64_t root_constant_dirty_mask;
+    uint64_t root_constant_valid_mask;
 };
 
 struct vkd3d_dynamic_state
@@ -3221,6 +3253,11 @@ struct d3d12_rtas_batch_state
     size_t scratch_usage_count;
     size_t scratch_usage_size;
 
+    bool has_deferred_scratch_query;
+    bool deferred_is_update;
+    size_t deferred_build_info_index;
+    size_t deferred_geometry_info_offset;
+
     struct vk_acceleration_structure_postbuild_info *postbuild_infos;
     size_t postbuild_infos_size;
     size_t postbuild_infos_count;
@@ -3534,6 +3571,7 @@ struct d3d12_command_list
     struct vkd3d_initial_transition *init_transitions;
     size_t init_transitions_size;
     size_t init_transitions_count;
+    struct hash_map init_transitions_set;
 
     struct vkd3d_query_ranges query_ranges;
 
@@ -3684,6 +3722,7 @@ struct d3d12_bundle_allocator
     void **chunks;
     size_t chunks_size;
     size_t chunks_count;
+    size_t current_chunk_index;
     size_t chunk_offset;
 
     struct d3d12_bundle *current_bundle;
@@ -4812,7 +4851,7 @@ struct vkd3d_copy_image_ops
     VkShaderModule vk_fs_uint_module;
     VkShaderModule vk_fs_stencil_module;
 
-    pthread_mutex_t mutex;
+    rwlock_t mutex;
 
     struct vkd3d_copy_image_pipeline *pipelines;
     size_t pipelines_size;
@@ -4919,7 +4958,7 @@ struct vkd3d_resolve_image_ops
     VkShaderModule vk_fs_depth_module;
     VkShaderModule vk_fs_stencil_module;
 
-    pthread_mutex_t mutex;
+    rwlock_t mutex;
 
     struct vkd3d_resolve_image_pipeline *pipelines;
     size_t pipelines_size;
@@ -4954,7 +4993,7 @@ struct vkd3d_swapchain_ops
     VkShaderModule vk_fs_module;
     VkSampler vk_samplers[2];
 
-    pthread_mutex_t mutex;
+    rwlock_t mutex;
 
     struct vkd3d_swapchain_pipeline *pipelines;
     size_t pipelines_size;
@@ -5109,7 +5148,7 @@ struct vkd3d_execute_indirect_ops
     struct vkd3d_execute_indirect_pipeline *pipelines;
     size_t pipelines_count;
     size_t pipelines_size;
-    pthread_mutex_t mutex;
+    rwlock_t mutex;
 };
 
 struct vkd3d_dstorage_decompress_args
@@ -6442,10 +6481,11 @@ struct d3d12_rt_state_object
     D3D12_STATE_OBJECT_FLAGS flags;
     struct d3d12_device *device;
 
-    /* Could potentially be a hashmap. */
+    /* Immutable lookup table built after finalizing exports[]. */
     struct d3d12_rt_state_object_identifier *exports;
     size_t exports_size;
     size_t exports_count;
+    struct hash_map export_map;
 
     struct vkd3d_shader_library_entry_point *entry_points;
     size_t entry_points_count;
@@ -6498,6 +6538,52 @@ struct d3d12_state_object_association
 #define VKD3D_ASSOCIATION_PRIORITY_DECLARED_STATE_OBJECT 4
 #define VKD3D_ASSOCIATION_PRIORITY_EXPLICIT_DEFAULT 5
 #define VKD3D_ASSOCIATION_PRIORITY_EXPLICIT 6
+
+#define VKD3D_STATE_OBJECT_ASSOCIATION_KIND_COUNT (VKD3D_SHADER_SUBOBJECT_KIND_RAYTRACING_PIPELINE_CONFIG1 + 1)
+
+struct d3d12_state_object_association_resolved
+{
+    const struct d3d12_state_object_association *association;
+    bool conflict;
+};
+
+struct d3d12_state_object_hit_group_import_node
+{
+    uint32_t hit_group_index;
+    uint32_t next;
+};
+
+struct d3d12_state_object_association_index
+{
+    const struct d3d12_state_object_association *associations;
+    size_t associations_count;
+    const D3D12_HIT_GROUP_DESC **hit_groups;
+    size_t hit_groups_count;
+
+    struct d3d12_state_object_association_resolved defaults[VKD3D_STATE_OBJECT_ASSOCIATION_KIND_COUNT];
+    struct hash_map explicit_map;
+    struct hash_map hit_group_import_map;
+    struct d3d12_state_object_hit_group_import_node *hit_group_import_nodes;
+    size_t hit_group_import_nodes_count;
+    size_t hit_group_import_nodes_size;
+    bool initialized;
+};
+
+bool d3d12_state_object_association_index_init(
+        struct d3d12_state_object_association_index *index,
+        const struct d3d12_state_object_association *associations,
+        size_t associations_count,
+        const D3D12_HIT_GROUP_DESC **hit_groups,
+        size_t hit_groups_count);
+
+void d3d12_state_object_association_index_cleanup(
+        struct d3d12_state_object_association_index *index);
+
+const struct d3d12_state_object_association *d3d12_state_object_association_index_find(
+        const struct d3d12_state_object_association_index *index,
+        enum vkd3d_shader_subobject_kind kind,
+        const struct vkd3d_shader_library_entry_point *entry,
+        LPCWSTR export);
 
 const struct d3d12_state_object_association *d3d12_state_object_find_association(
         enum vkd3d_shader_subobject_kind kind,

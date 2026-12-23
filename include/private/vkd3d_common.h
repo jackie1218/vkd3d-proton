@@ -87,19 +87,18 @@ static inline unsigned int vkd3d_popcount(unsigned int v)
 #endif
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VKD3D_EXPECT_TRUE(x) __builtin_expect(!!(x), 1)
+#define VKD3D_EXPECT_FALSE(x) __builtin_expect(!!(x), 0)
+#else
+#define VKD3D_EXPECT_TRUE(x) (x)
+#define VKD3D_EXPECT_FALSE(x) (x)
+#endif
+
 static inline bool vkd3d_bitmask_is_contiguous(unsigned int mask)
 {
-    unsigned int i, j;
-
-    for (i = 0, j = 0; i < sizeof(mask) * CHAR_BIT; ++i)
-    {
-        if (mask & (1u << i))
-            ++j;
-        else if (j)
-            break;
-    }
-
-    return vkd3d_popcount(mask) == j;
+    unsigned int m = mask + (mask & (~mask + 1u));
+    return (m & (m - 1u)) == 0;
 }
 
 /* Returns 64 for mask == 0 */
@@ -318,12 +317,25 @@ static inline float vkd3d_fixed_24_8_to_float(int32_t i)
 static inline uint64_t vkd3d_get_current_time_ns(void)
 {
 #ifdef _WIN32
-    LARGE_INTEGER li, lf;
-    uint64_t whole, part;
+    static UINT64 cached_freq;
+    uint64_t freq, whole, part;
+    LARGE_INTEGER li;
+
+    freq = vkd3d_atomic_uint64_load_explicit(&cached_freq, vkd3d_memory_order_relaxed);
+    if (VKD3D_EXPECT_FALSE(!freq))
+    {
+        LARGE_INTEGER lf;
+        QueryPerformanceFrequency(&lf);
+        freq = (uint64_t)lf.QuadPart;
+        vkd3d_atomic_uint64_store_explicit(&cached_freq, freq, vkd3d_memory_order_relaxed);
+    }
+
     QueryPerformanceCounter(&li);
-    QueryPerformanceFrequency(&lf);
-    whole = (li.QuadPart / lf.QuadPart) * 1000000000;
-    part = ((li.QuadPart % lf.QuadPart) * 1000000000) / lf.QuadPart;
+    if (VKD3D_EXPECT_TRUE(freq == 10000000ull))
+        return (uint64_t)li.QuadPart * 100ull;
+
+    whole = ((uint64_t)li.QuadPart / freq) * 1000000000ull;
+    part = (((uint64_t)li.QuadPart % freq) * 1000000000ull) / freq;
     return whole + part;
 #else
     struct timespec ts;
@@ -346,13 +358,5 @@ static inline uint64_t vkd3d_get_current_time_ticks(void)
     return vkd3d_get_current_time_ns();
 #endif
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#define VKD3D_EXPECT_TRUE(x) __builtin_expect(!!(x), 1)
-#define VKD3D_EXPECT_FALSE(x) __builtin_expect(!!(x), 0)
-#else
-#define VKD3D_EXPECT_TRUE(x) (x)
-#define VKD3D_EXPECT_FALSE(x) (x)
-#endif
 
 #endif  /* __VKD3D_COMMON_H */

@@ -30,7 +30,7 @@ static inline VkDeviceAddress vkd3d_va_map_get_block_address(VkDeviceAddress va)
     return (va >> VKD3D_VA_BLOCK_SIZE_BITS) & VKD3D_VA_BLOCK_MASK;
 }
 
-static struct vkd3d_va_block *vkd3d_va_map_find_block(struct vkd3d_va_map *va_map, VkDeviceAddress va)
+static struct vkd3d_va_tree *vkd3d_va_map_find_tree(struct vkd3d_va_map *va_map, VkDeviceAddress va)
 {
     VkDeviceAddress next_address = vkd3d_va_map_get_next_address(va);
     struct vkd3d_va_tree *tree = &va_map->va_tree;
@@ -40,18 +40,25 @@ static struct vkd3d_va_block *vkd3d_va_map_find_block(struct vkd3d_va_map *va_ma
         tree = vkd3d_atomic_ptr_load_explicit(&tree->next[next_address & VKD3D_VA_NEXT_MASK], vkd3d_memory_order_acquire);
         next_address >>= VKD3D_VA_NEXT_BITS;
     }
-    
+
+    return tree;
+}
+
+static struct vkd3d_va_block *vkd3d_va_map_find_block(struct vkd3d_va_map *va_map, VkDeviceAddress va)
+{
+    struct vkd3d_va_tree *tree = vkd3d_va_map_find_tree(va_map, va);
+
     if (!tree)
         return NULL;
 
     return &tree->blocks[vkd3d_va_map_get_block_address(va)];
 }
 
-static struct vkd3d_va_block *vkd3d_va_map_get_block(struct vkd3d_va_map *va_map, VkDeviceAddress va)
+static struct vkd3d_va_tree *vkd3d_va_map_get_tree(struct vkd3d_va_map *va_map, VkDeviceAddress va)
 {
     VkDeviceAddress next_address = vkd3d_va_map_get_next_address(va);
     struct vkd3d_va_tree *tree, **tree_ptr;
-    
+
     tree = &va_map->va_tree;
 
     while (next_address)
@@ -74,8 +81,8 @@ static struct vkd3d_va_block *vkd3d_va_map_get_block(struct vkd3d_va_map *va_map
 
         next_address >>= VKD3D_VA_NEXT_BITS;
     }
-    
-    return &tree->blocks[vkd3d_va_map_get_block_address(va)];
+
+    return tree;
 }
 
 static void vkd3d_va_map_cleanup_tree(struct vkd3d_va_tree *tree)
@@ -137,20 +144,26 @@ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resour
 
         while (block_va < max_va)
         {
-            block = vkd3d_va_map_get_block(va_map, block_va);
+            struct vkd3d_va_tree *tree = vkd3d_va_map_get_tree(va_map, block_va);
+            size_t block_idx = (size_t)vkd3d_va_map_get_block_address(block_va);
 
-            if (block_va < min_va)
+            while (block_va < max_va && block_idx < VKD3D_VA_BLOCK_COUNT)
             {
-                vkd3d_atomic_uint64_store_explicit(&block->r.va, min_va, vkd3d_memory_order_relaxed);
-                vkd3d_atomic_ptr_store_explicit(&block->r.resource, resource, vkd3d_memory_order_relaxed);
-            }
-            else
-            {
-                vkd3d_atomic_uint64_store_explicit(&block->l.va, max_va, vkd3d_memory_order_relaxed);
-                vkd3d_atomic_ptr_store_explicit(&block->l.resource, resource, vkd3d_memory_order_relaxed);
-            }
+                block = &tree->blocks[block_idx++];
 
-            block_va += VKD3D_VA_BLOCK_SIZE;
+                if (block_va < min_va)
+                {
+                    vkd3d_atomic_uint64_store_explicit(&block->r.va, min_va, vkd3d_memory_order_relaxed);
+                    vkd3d_atomic_ptr_store_explicit(&block->r.resource, resource, vkd3d_memory_order_relaxed);
+                }
+                else
+                {
+                    vkd3d_atomic_uint64_store_explicit(&block->l.va, max_va, vkd3d_memory_order_relaxed);
+                    vkd3d_atomic_ptr_store_explicit(&block->l.resource, resource, vkd3d_memory_order_relaxed);
+                }
+
+                block_va += VKD3D_VA_BLOCK_SIZE;
+            }
         }
     }
     else
@@ -166,7 +179,8 @@ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resour
                     sizeof(*va_map->small_entries) * (va_map->small_entries_count - index));
 
             va_map->small_entries[index] = resource;
-            va_map->small_entries_count += 1;
+            vkd3d_atomic_size_store_explicit(&va_map->small_entries_count,
+                    va_map->small_entries_count + 1, vkd3d_memory_order_release);
         }
 
         pthread_mutex_unlock(&va_map->mutex);
@@ -187,20 +201,35 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
 
         while (block_va < max_va)
         {
-            block = vkd3d_va_map_get_block(va_map, block_va);
+            struct vkd3d_va_tree *tree = vkd3d_va_map_find_tree(va_map, block_va);
+            size_t block_idx = (size_t)vkd3d_va_map_get_block_address(block_va);
 
-            if (vkd3d_atomic_ptr_load_explicit(&block->l.resource, vkd3d_memory_order_relaxed) == resource)
+            if (!tree)
             {
-                vkd3d_atomic_uint64_store_explicit(&block->l.va, 0, vkd3d_memory_order_relaxed);
-                vkd3d_atomic_ptr_store_explicit(&block->l.resource, NULL, vkd3d_memory_order_relaxed);
-            }
-            else if (vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_relaxed) == resource)
-            {
-                vkd3d_atomic_uint64_store_explicit(&block->r.va, 0, vkd3d_memory_order_relaxed);
-                vkd3d_atomic_ptr_store_explicit(&block->r.resource, NULL, vkd3d_memory_order_relaxed);
+                VkDeviceAddress remaining = (VKD3D_VA_BLOCK_COUNT - block_idx) << VKD3D_VA_BLOCK_SIZE_BITS;
+                if (remaining >= max_va - block_va)
+                    break;
+                block_va += remaining;
+                continue;
             }
 
-            block_va += VKD3D_VA_BLOCK_SIZE;
+            while (block_va < max_va && block_idx < VKD3D_VA_BLOCK_COUNT)
+            {
+                block = &tree->blocks[block_idx++];
+
+                if (vkd3d_atomic_ptr_load_explicit(&block->l.resource, vkd3d_memory_order_relaxed) == resource)
+                {
+                    vkd3d_atomic_uint64_store_explicit(&block->l.va, 0, vkd3d_memory_order_relaxed);
+                    vkd3d_atomic_ptr_store_explicit(&block->l.resource, NULL, vkd3d_memory_order_relaxed);
+                }
+                else if (vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_relaxed) == resource)
+                {
+                    vkd3d_atomic_uint64_store_explicit(&block->r.va, 0, vkd3d_memory_order_relaxed);
+                    vkd3d_atomic_ptr_store_explicit(&block->r.resource, NULL, vkd3d_memory_order_relaxed);
+                }
+
+                block_va += VKD3D_VA_BLOCK_SIZE;
+            }
         }
     }
     else
@@ -209,10 +238,12 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
 
         if (vkd3d_va_map_find_small_entry(va_map, resource->va, &index) == resource)
         {
-            va_map->small_entries_count -= 1;
+            size_t new_count = va_map->small_entries_count - 1;
 
             memmove(&va_map->small_entries[index], &va_map->small_entries[index + 1],
-                    sizeof(*va_map->small_entries) * (va_map->small_entries_count - index));
+                    sizeof(*va_map->small_entries) * (new_count - index));
+            vkd3d_atomic_size_store_explicit(&va_map->small_entries_count,
+                    new_count, vkd3d_memory_order_release);
         }
 
         pthread_mutex_unlock(&va_map->mutex);
@@ -221,8 +252,13 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
 
 static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_map *va_map, VkDeviceAddress va)
 {
-    struct vkd3d_va_block *block = vkd3d_va_map_find_block(va_map, va);
     struct vkd3d_unique_resource *resource = NULL;
+    struct vkd3d_va_block *block;
+
+    if (!va)
+        return NULL;
+
+    block = vkd3d_va_map_find_block(va_map, va);
 
     if (block)
     {
@@ -232,7 +268,7 @@ static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_
             resource = vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_relaxed);
     }
 
-    if (!resource)
+    if (!resource && vkd3d_atomic_size_load_explicit(&va_map->small_entries_count, vkd3d_memory_order_acquire) != 0)
     {
         pthread_mutex_lock(&va_map->mutex);
         resource = vkd3d_va_map_find_small_entry(va_map, va, NULL);
@@ -463,14 +499,15 @@ void vkd3d_va_map_remove_descriptor_heap(struct vkd3d_va_map *va_map,
 size_t vkd3d_va_map_query_descriptor_heap_offset(struct vkd3d_va_map *va_map,
         uintptr_t va, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
-    const struct vkd3d_descriptor_heap_mapping *mappings = type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-            ? va_map->resource_mappings : va_map->sampler_mappings;
+    const struct vkd3d_descriptor_heap_mapping *mappings;
     size_t ret = SIZE_MAX;
     size_t count;
     size_t i;
 
     pthread_mutex_lock(&va_map->mutex);
 
+    mappings = type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            ? va_map->resource_mappings : va_map->sampler_mappings;
     count = type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ?
             va_map->resource_mappings_count : va_map->sampler_mappings_count;
 

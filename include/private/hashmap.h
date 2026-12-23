@@ -49,6 +49,7 @@ struct hash_map
     size_t entry_size;
     uint32_t entry_count;
     uint32_t used_count;
+    uint8_t shift;
 };
 
 static inline struct hash_map_entry *hash_map_get_entry(const struct hash_map *hash_map, uint32_t entry_idx)
@@ -58,21 +59,20 @@ static inline struct hash_map_entry *hash_map_get_entry(const struct hash_map *h
 
 static inline uint32_t hash_map_get_entry_idx(const struct hash_map *hash_map, uint32_t hash_value)
 {
-    return hash_value % hash_map->entry_count;
+    /* Fibonacci hashing mixes low-entropy / pointer-aligned hashes before indexing power-of-two tables. */
+    return (uint32_t)(hash_value * 2654435761u) >> hash_map->shift;
 }
 
 static inline uint32_t hash_map_next_entry_idx(const struct hash_map *hash_map, uint32_t entry_idx)
 {
-    uint32_t next_idx = entry_idx + 1;
-    return next_idx < hash_map->entry_count ? next_idx : 0;
+    return (entry_idx + 1) & (hash_map->entry_count - 1);
 }
 
 static inline uint32_t hash_map_next_size(uint32_t old_size)
 {
-    /* This yields a sequence of primes and numbers with two
-     * relatively large prime factors for any reasonable hash
-     * table size */
-    return old_size ? (old_size * 2 + 5) : 37;
+    if (old_size >= (1u << 31))
+        return 0;
+    return old_size ? (old_size * 2) : 32;
 }
 
 static inline bool hash_map_grow(struct hash_map *hash_map)
@@ -84,11 +84,14 @@ static inline bool hash_map_grow(struct hash_map *hash_map)
     old_entries = hash_map->entries;
 
     new_count = hash_map_next_size(hash_map->entry_count);
+    if (!new_count)
+        return false;
 
     if (!(new_entries = vkd3d_calloc(new_count, hash_map->entry_size)))
         return false;
 
     hash_map->entry_count = new_count;
+    hash_map->shift = (uint8_t)(32 - vkd3d_log2i(new_count));
     hash_map->entries = new_entries;
 
     for (i = 0; i < old_count; i++)
@@ -117,8 +120,9 @@ static inline bool hash_map_grow(struct hash_map *hash_map)
 
 static inline bool hash_map_should_grow_before_insert(struct hash_map *hash_map)
 {
-    /* Allow a load factor of 0.7 for performance reasons */
-    return 10 * hash_map->used_count >= 7 * hash_map->entry_count;
+    /* Allow a load factor of ~0.6875 (11/16) without 32-bit multiplication overflow */
+    return hash_map->used_count >=
+            ((hash_map->entry_count >> 1) + (hash_map->entry_count >> 3) + (hash_map->entry_count >> 4));
 }
 
 static inline struct hash_map_entry *hash_map_find(const struct hash_map *hash_map, const void *key)
@@ -190,6 +194,9 @@ static inline void hash_map_iter(struct hash_map *hash_map, pfn_hash_map_iterato
 {
     uint32_t i;
 
+    if (!hash_map->used_count)
+        return;
+
     for (i = 0; i < hash_map->entry_count; i++)
     {
         struct hash_map_entry *e = void_ptr_offset(hash_map->entries, hash_map->entry_size * i);
@@ -207,12 +214,16 @@ static inline void hash_map_init(struct hash_map *hash_map, pfn_hash_func hash_f
     hash_map->entry_size = entry_size;
     hash_map->entry_count = 0;
     hash_map->used_count = 0;
+    hash_map->shift = 0;
     assert(entry_size > sizeof(struct hash_map_entry));
 }
 
 static inline void hash_map_clear(struct hash_map *hash_map)
 {
     uint32_t i;
+
+    if (!hash_map->used_count)
+        return;
 
     for (i = 0; i < hash_map->entry_count; i++)
     {
@@ -230,6 +241,7 @@ static inline void hash_map_free(struct hash_map *hash_map)
     hash_map->entries = NULL;
     hash_map->entry_count = 0;
     hash_map->used_count = 0;
+    hash_map->shift = 0;
 }
 
 static inline uint32_t hash_combine(uint32_t old_hash, uint32_t new_hash) {
@@ -243,12 +255,23 @@ static inline uint32_t hash_uint64(uint64_t n)
 
 static inline uint32_t hash_data(const void *data, size_t size)
 {
-    const uint32_t *input = (const uint32_t*)data;
+    const uint8_t *input = (const uint8_t *)data;
     uint32_t hash = 0;
+    uint32_t word;
     size_t i;
 
-    for (i = 0; i < size / sizeof(*input); i++)
-        hash = hash_combine(hash, input[i]);
+    for (i = 0; i + sizeof(word) <= size; i += sizeof(word))
+    {
+        memcpy(&word, input + i, sizeof(word));
+        hash = hash_combine(hash, word);
+    }
+
+    if (i < size)
+    {
+        word = 0;
+        memcpy(&word, input + i, size - i);
+        hash = hash_combine(hash, word);
+    }
 
     return hash;
 }
